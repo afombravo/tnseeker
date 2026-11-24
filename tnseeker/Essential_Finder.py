@@ -5,9 +5,9 @@ import os
 import numpy as np
 import scipy
 import re
-from tnseeker.extras.possion_binom import PoiBin
-from tnseeker.extras.helper_functions import colourful_errors,csv_writer,subprocess_cmd,file_finder,variables_parser,gb_parser,gff_parser,inter_gene_annotater,adjust_spines
-from scipy.stats import binomtest
+from tnseeker.extras.helper_functions import colourful_errors,csv_writer,subprocess_cmd,file_finder,variables_parser,load_features,inter_gene_annotater,adjust_spines
+from scipy.stats import binomtest, binom
+from scipy.special import logsumexp
 import multiprocessing
 import matplotlib.pyplot as plt
 import sys
@@ -414,33 +414,42 @@ def poisson_binomial(events, motiv_inbox, tn_chance):
     Returns
     -------
     float
-        The absolute value of the Poisson binomial CDF evaluated at the 
-        total number of successes, where 'successes' is the sum of motif 
-        transposon insertion occurrences (capped by the sum of events).
+        P(X <= k), the Poisson binomial CDF evaluated at k, the total number
+        of observed insertions (capped by the sum of events).
 
     Notes
     -----
-    - The function defines an inner helper, `chance_matrix`, which constructs a 
-    probability array (`p_effective`) for each event occurrence.
-    - `PoiBin` is used to calculate the Poisson binomial distribution.
-    - The return value is wrapped in `abs()` to handle potential negative 
-    rounding issues in extreme cases.
+    All trials sharing a motif share the same probability, so X is the sum of
+    independent binomials Binom(events[j], tn_chance[j]). The CDF is computed
+    exactly by convolving their log-PMFs truncated at k: O(n_motifs * k^2),
+    independent of domain length, and accurate down to ~1e-300 (the previous
+    DFT-based PoiBin had an absolute error floor of ~1e-16 and could return
+    negative values for strongly essential genes).
     """
-    def chance_matrix(events, motiv_inbox, tn_chance):
-        p_effective = np.array(())
-        for i, (chance, number) in enumerate(zip(tn_chance, events)):
-            for i in range(number):
-                p_effective = np.append(p_effective, chance)
-        sucess = np.sum(motiv_inbox)
-        # due to insertion redundancy (+ and - strand), sometimes there are more insertions than bp
-        if sucess > np.sum(events):
-            sucess = np.sum(events)
-        return sucess, p_effective
-    
-    sucess, p_effective = chance_matrix(events, motiv_inbox, tn_chance)
-    pb = PoiBin(p_effective)
-    # in some cases of highly biassed transposon, essential genes can be so significant that p < 0 (probably some bug on the poisson code)
-    return abs(pb.cdf(int(sucess)))
+    n = np.asarray(events, dtype=np.int64).ravel()
+    p = np.asarray(tn_chance, dtype=np.float64).ravel()
+    keep = n > 0
+    n, p = n[keep], p[keep]
+    if not np.all((p >= 0) & (p <= 1)):  # also catches NaN
+        colourful_errors("FATAL", "Abnormal insertion density - probabilities must lie within [0, 1]")
+
+    # due to insertion redundancy (+ and - strand), sometimes there are more insertions than bp
+    k = int(min(np.sum(motiv_inbox), n.sum()))
+    if k >= n.sum():
+        return 1.0 #no chance of essentiality
+
+    x = np.arange(k + 1)
+    log_acc = np.zeros(1)  # log-PMF of the running sum, truncated at k
+    for n_j, p_j in zip(n, p):
+        log_b = binom.logpmf(x[:min(n_j, k) + 1], n_j, p_j)
+        a_max, b_max = log_acc.max(), log_b.max()
+        if not (np.isfinite(a_max) and np.isfinite(b_max)):
+            return 0.0  # all mass lies above k
+        # convolve in linear space after max-shifting, then return to log space
+        conv = np.convolve(np.exp(log_acc - a_max), np.exp(log_b - b_max))[:k + 1]
+        with np.errstate(divide="ignore"):
+            log_acc = np.log(conv) + a_max + b_max
+    return float(min(1.0, np.exp(logsumexp(log_acc))))
 
 
 def essentials(chunk, variables):
@@ -666,31 +675,27 @@ def pvaluing(names, pvalues_list, pvaluing_array, pvalue, variables, baseline_es
         rejected_baseline_nonessentials, strain_existent_nonessentials
 
 
-def basket_storage():
-    ''' The basket_storage function forwards the program to the correct annotation
-    parser function based on the input annotation file format.'''
+def basket_storage(features):
+    ''' The basket_storage function builds the gene basket from the annotated
+    features (see load_features) and adds the intergenic regions.'''
 
     colourful_errors("INFO",
         "Parsing gene annotations.")
 
-    file = variables.annotation_file_paths[0]
+    basket = {}
+    for gene_info in features:
+        basket = gene_basket_maker(basket, gene_info)
 
-    if variables.annotation_type == "gff":
-        basket, genes = gene_info_parser_gff(file)
-
-    elif variables.annotation_type == "gb":
-        basket, genes = gene_info_parser_genbank(file)
-    
     if len(basket) == 0:
         colourful_errors("FATAL",
-            "Watch out, no genomic features were loaded. The gb file is not being parsed correctly.")
+            "Watch out, no genomic features were loaded. The annotation file is not being parsed correctly.")
         exit()
 
     contigs = {}
     for contig in variables.genome_seq:
         contigs[contig] = len(variables.genome_seq[contig])
 
-    intergenic_regions = inter_gene_annotater(genes, contigs, variables.ir_size_cutoff)
+    intergenic_regions = inter_gene_annotater(features, contigs, variables.ir_size_cutoff)
     for ir in intergenic_regions:
         basket[ir] = Gene(gene=ir,
                             start=intergenic_regions[ir][0],
@@ -702,7 +707,7 @@ def basket_storage():
     return basket
 
 
-def gene_basket_maker(basket,genes,gene_info):
+def gene_basket_maker(basket,gene_info):
 
     if gene_info["domain_size"] > variables.biggest_gene:
         variables.biggest_gene = gene_info["domain_size"]
@@ -716,51 +721,27 @@ def gene_basket_maker(basket,genes,gene_info):
                                     contig=gene_info["contig"],
                                     start_trim=int(gene_info["start"]+(gene_info["domain_size"]*variables.subdomain_length[0])),
                                     end_trim=int(gene_info["start"]+(gene_info["domain_size"]*variables.subdomain_length[1])))
-
-    genes.append((gene_info["start"],gene_info["end"],gene_info["orientation"],gene_info["gene"],gene_info["contig"]))
-    return basket,genes
-
-def gene_info_parser_genbank(file):
-
-    basket = {}
-    genes = []
-    for rec in SeqIO.parse(file, "gb"):
-        for feature in rec.features:
-            gene_info = gb_parser(feature)
-            if gene_info["ID"] != None:
-                gene_info["contig"] = rec.id
-                basket, genes = gene_basket_maker(basket,genes,gene_info)
-    return basket, genes
-
-def gene_info_parser_gff(file):
-
-    genes = []
-    basket = {}
-    with open(file) as current:
-        for line in current:
-            line = line.split('\t')
-            gene_info = gff_parser(line)
-            if gene_info:
-                basket, genes = gene_basket_maker(basket,genes,gene_info)
-    return basket, genes
+    return basket
 
 def insertions_parser():
 
     insertions_df = pd.read_csv(variables.insertion_file_path)
-    insertions_df["unique"] = insertions_df["#Contig"] + \
-        insertions_df["position"].astype(str)+insertions_df["Orientation"]
-    insertions_df.drop_duplicates(subset=['unique'], inplace=True)
+    # an insertion inside overlapping genes has one row per gene
+    insertions_df["unique"] = insertions_df["#Contig"].astype(str) + ":" + \
+        insertions_df["position"].astype(str) + insertions_df["Orientation"]
 
     colourful_errors("INFO",
-            f"Total Insertions in library: {len(insertions_df)}")
+            f"Total Insertions in library: {insertions_df['unique'].nunique()}")
 
     insertions_df.drop(
-        ['Read Counts', 'Average mapQ across reads', "unique"], axis=1, inplace=True)
+        ['Read Counts', 'Average mapQ across reads'], axis=1, inplace=True)
 
+    # keep insertions inside the analysed fraction of at least one of their features
     insertions_df = insertions_df[insertions_df["Relative Position in Gene (0-1)"].astype(
         float) <= variables.subdomain_length[1]]
     insertions_df = insertions_df[insertions_df["Relative Position in Gene (0-1)"].astype(
         float) >= variables.subdomain_length[0]]
+    insertions_df = insertions_df.drop_duplicates(subset=['unique']).drop(columns=['unique'])
 
     variables.total_insertions = len(insertions_df) #all insertions
 
@@ -1115,34 +1096,26 @@ def genome_loader():
     ''' This function loads the genome sequence and stores it in a dictionary 
     named `genome_seq` under their respective contigs. It also initializes 
     empty dictionaries named `borders_contig`, `orientation_contig`, and 
-    `insertions_contig` for each contig. The function works differently 
-    depending on the format of the annotation file: if it is in GFF format, 
-    it reads the sequence from a FASTA file referenced in `annotation_file_paths[1]`,
-    while if it is in GenBank format, it reads the sequence from the GenBank 
-    file referenced in `annotation_file_paths[0]`. The function also prints 
-    out the name of each loaded contig. '''
+    `insertions_contig` for each contig. The annotation is read with
+    load_features; for GFF the sequence comes from the FASTA file referenced
+    in `annotation_file_paths[1]`, for GenBank from the GenBank file itself.
+    Returns the annotated features. '''
 
-    if variables.annotation_type == "gff":
-        with open(variables.annotation_file_paths[1]) as current:
-            for line in current:
-                if ">" in line:
-                    contig = line.split()[0][1:]
-                    variables.genome_seq[contig] = ""
-                else:
-                    variables.genome_seq[contig] += line[:-1]
+    fasta = variables.annotation_file_paths[1] if variables.annotation_type == "gff" else None
+    features, contig_lengths, sequences = load_features(variables.annotation_file_paths[0], fasta)
 
-        for contig in variables.genome_seq:
-            colourful_errors("INFO",f"Loaded contig {contig}")
-            variables.genome_length += len(variables.genome_seq[contig])
+    missing = [contig for contig in contig_lengths if contig not in sequences]
+    if missing:
+        colourful_errors("FATAL",
+            f"No sequence found for contig(s) {', '.join(missing)}. Check the genome fasta / genbank file.")
+        exit()
 
-    elif variables.annotation_type == "gb":
-        for rec in SeqIO.parse(variables.annotation_file_paths[0], "gb"):
-            variables.genome_length = len(rec.seq)
-            variables.annotation_contig = rec.id
-            colourful_errors("INFO",
-                    f"Loaded contig {variables.annotation_contig}")
-            variables.genome_seq[variables.annotation_contig] = str(rec.seq)
-    
+    variables.genome_seq = sequences
+    variables.genome_length = 0
+    for contig in variables.genome_seq:
+        colourful_errors("INFO",f"Loaded contig {contig}")
+        variables.genome_length += len(variables.genome_seq[contig])
+
     variables.transposon_motiv_count = {}
     variables.chance_motif_tn = {}
     
@@ -1155,7 +1128,10 @@ def genome_loader():
         variables.transposon_motiv_count[contig] = {}
         variables.chance_motif_tn[contig] = {}
 
+    return features
+
 def genome_probability_2feature_range(basket, genome_sub_divider):
+    # gets the local genome area around each gene so that we can normalize for the local area only.
     for id_gene in basket:
         feature = basket[id_gene]
         half_way = int((feature.end - feature.start) / 2) + feature.start
@@ -1175,6 +1151,7 @@ def genome_probability_2feature_range(basket, genome_sub_divider):
                 genome_normalization_range_up = len(variables.genome_seq[feature.contig])
                 genome_normalization_range_down_circle = 0
                 
+        # if multiple contigs or genomes are present:   
         else:
             if genome_normalization_range_down < 0:
                 genome_normalization_range_down = 0
@@ -1182,8 +1159,8 @@ def genome_probability_2feature_range(basket, genome_sub_divider):
                 genome_normalization_range_up = len(variables.genome_seq[feature.contig])
             
         stacked_probability,counter = 0,0
-        for key in variables.chance_motif_tn[feature.contig]:
 
+        for key in variables.chance_motif_tn[feature.contig]:
             if (key >= genome_normalization_range_down ) & (key <= genome_normalization_range_up):
                 counter+=1
                 stacked_probability += variables.chance_motif_tn[feature.contig][key]
@@ -1193,6 +1170,7 @@ def genome_probability_2feature_range(basket, genome_sub_divider):
                     counter+=1
                     stacked_probability += variables.chance_motif_tn[feature.contig][key]
         
+        #edge case of division by zero when no keys match inside the range
         basket[id_gene].genome_normalization_range = stacked_probability/counter  
     return basket
 
@@ -1231,19 +1209,17 @@ def domain_iterator(basket):
         basket = orientation_pvaluing(basket)
         pvalue_listing, euclidean_points = multi_pvalue_iter(basket)
         # point where TPR_sensitivity = 1 and 1-specificity = 0
-        convergence = [[0] + [1]] * len(np.array(euclidean_points[0]))
 
         #lower is better
         distances = scipy.spatial.distance.cdist(
-            np.array(euclidean_points[0]), np.array(convergence), 'euclidean')
+            np.array(euclidean_points[0]), np.array([[0] + [1]]), 'euclidean')
 
         optimal_distance = []
         # returns first entry of the array of ecludian
         list(filter(lambda x: optimal_distance.append(x[0]), distances))
         # gives the index of the inflexion point. that minimizes the eucledian distances
-        inflexion_points_index = (
-            optimal_distance.index(min(optimal_distance)))
-
+        inflexion_points_index = (optimal_distance.index(min(distances)))
+        
         pvalue = pvalue_listing[inflexion_points_index][0]
         best_distance = optimal_distance[inflexion_points_index]
 
@@ -1464,7 +1440,7 @@ def main(argv):
     
     inputs(argv)
     path_finder()
-    genome_loader()
+    features = genome_loader()
     insertions_parser()
     evaluator_basket = blast_maker()
     if (len(variables.true_positives) != 0) or (len(variables.true_negatives) != 0):
@@ -1473,7 +1449,7 @@ def main(argv):
     else:
         pvalue = variables.pvalue
 
-    basket = gene_insertion_matrix(basket_storage())
+    basket = gene_insertion_matrix(basket_storage(features))
     basket = domain_resizer(variables.best_domain_size, basket)
     basket = genome_probability_2feature_range(basket, variables.best_genome_size)
     basket = multi_annotater(basket)

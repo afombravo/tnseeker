@@ -1,9 +1,7 @@
 import numpy as np
 import os
-from tnseeker.extras.helper_functions import colourful_errors,csv_writer,file_finder,variables_parser,gb_parser,gff_parser,inter_gene_annotater,bowtie2parser
+from tnseeker.extras.helper_functions import colourful_errors,csv_writer,file_finder,variables_parser,load_features,inter_gene_annotater,bowtie2parser,reference_border
 from matplotlib import pyplot as plt
-from Bio import SeqIO
-import multiprocessing
 from colorama import Fore
 import sys
 
@@ -62,9 +60,8 @@ def plotter(insertion_count, naming, output_folder):
 class Insertion():
     
     def __init__(self, contig=None, local=None, border=None, orientation=None,\
-                 count=None,barcode=None,name=None,product=None,gene_orient=None,
-                 relative_gene_pos=None,mapQ=0,read_id=None):
-        
+                 count=None,barcode=None,mapQ=0,read_id=None):
+
         self.contig = contig
         self.local = local
         self.orientation = orientation
@@ -72,20 +69,25 @@ class Insertion():
         self.count = count
         self.mapQ = mapQ
         self.barcode = barcode or {}
-        self.name = name
-        self.product = product
-        self.gene_orient = gene_orient
-        self.relative_gene_pos = relative_gene_pos
         self.read_id = read_id
+        # one (name, product, gene orientation, relative position) per feature containing the insertion
+        self.annotations = []
+
+    def annotation_rows(self):
+        ''' Annotation columns for the output tables: one entry per feature
+        containing the insertion (an insertion in overlapping genes is listed
+        once per gene), or a single empty entry when it is in none. '''
+        return self.annotations or [(None, None, None, None)]
 
 def extractor():
 
-    aligned_reads, aligned_valid_reads = 0, 0
+    aligned_reads, aligned_valid_reads, junction_clipped_reads = 0, 0, 0
     insertion_count = {}
-    
+
+    # [forward, reverse] flags of the transposon read (read 1 in paired-end runs)
     flag_list = [0, 16]
     if variables['seq_type']=="PE":
-        flag_list = [83, 99] 
+        flag_list = [99, 83]
         
     sam_file = variables['files'][0]
 
@@ -100,6 +102,9 @@ def extractor():
             if "aligned_reads" in sam_output:
                 aligned_reads += 1
 
+            if "junction_clipped" in sam_output:
+                junction_clipped_reads += 1
+
             if "aligned_valid_reads" in sam_output:
                 aligned_valid_reads += 1
                 key = (sam_output["contig"], sam_output["local"], sam_output["orientation"])
@@ -107,8 +112,7 @@ def extractor():
                     insertion_count[key] = Insertion(contig=sam_output["contig"], 
                                                         local=sam_output["local"], 
                                                         orientation=sam_output["orientation"], 
-                                                        count=1, 
-                                                        border=sam_output["border"],
+                                                        count=1,
                                                         mapQ=sam_output["map_quality"])
                 else: 
                     insertion_count[key].count += 1
@@ -125,60 +129,33 @@ def extractor():
                             insertion_count[key].barcode[bar] = 1
 
     for key in insertion_count:
-        insertion_count[key].mapQ = insertion_count[key].mapQ / insertion_count[key].count    
+        insertion_count[key].mapQ = insertion_count[key].mapQ / insertion_count[key].count
 
-    len_insertion_count_divider = int(len(insertion_count) / variables['cpus'])
-    batch_goals = {}
-    for i in range(variables['cpus']):
-        batch_goals[i] = set()
-        for j,key in enumerate(insertion_count):
-            if j >= len_insertion_count_divider * i:
-                if i != variables['cpus']-1:
-                    if len(batch_goals[i]) <= len_insertion_count_divider:
-                        batch_goals[i].add(key)
-                    else:
-                        break
-                else:
-                    batch_goals[i].add(key)
+    annotations,contigs,sequences = annotation_ETL()
+
+    # junction dinucleotide from the reference (not the read), see reference_border
+    missing_contigs = set()
+    for insertion in insertion_count.values():
+        if insertion.contig in sequences:
+            insertion.seq = reference_border(sequences[insertion.contig], int(insertion.local), insertion.orientation)
+        else:
+            insertion.seq = ""
+            missing_contigs.add(insertion.contig)
+    if missing_contigs:
+        colourful_errors("WARNING",
+            f"No reference sequence for contig(s) {', '.join(sorted(missing_contigs))}; their insertions have no border sequence.")
 
     colourful_errors("INFO","Annotating insertions.")
 
-    annotations_dict,contigs = annotation_ETL()
-
-    if not annotations_dict:
+    if not annotations:
         colourful_errors("WARNING","Watch out, no genomic features were found. The annotation file is not being parsed correctly, or was not loaded - check paths.")
 
-    result_objs = []
-    pool = multiprocessing.Pool(processes = variables['cpus'])
-    for batch in batch_goals:
+    final_compiled_insertions = dict(insertion_count)
+    if variables['read_threshold']:
+        final_compiled_insertions = dict_filter(final_compiled_insertions, variables['read_value'])
 
-        insertion_count_filtered = {}
-        for key in insertion_count:
-            if key in batch_goals[batch]:
-                insertion_count_filtered[key] = insertion_count[key]
-
-        result=pool.apply_async(annotation_processer, 
-                            args=(annotations_dict,insertion_count_filtered))
-    
-        result_objs.append(result)
-    pool.close()
-    pool.join()
-        
-    result = [result.get() for result in result_objs]
-    
-    final_compiled_insertions = {}
-    for insertion in result:
-        final_compiled_insertions = {**final_compiled_insertions, **insertion}
-
-    intergenic_regions = inter_gene_annotater(annotations_dict, contigs, variables['intergenic_size_cutoff'])
-
-    for ir in intergenic_regions:
-        for key in final_compiled_insertions:
-            if final_compiled_insertions[key].name is None:
-                if final_compiled_insertions[key].contig == intergenic_regions[ir][3]:
-                    if intergenic_regions[ir][0] <= int(final_compiled_insertions[key].local) <= intergenic_regions[ir][1]:
-                        final_compiled_insertions[key].name = ir
-                        final_compiled_insertions[key].relative_gene_pos = (int(final_compiled_insertions[key].local) - intergenic_regions[ir][0]) / intergenic_regions[ir][2]
+    intergenic_regions = inter_gene_annotater(annotations, contigs, variables['intergenic_size_cutoff'])
+    final_compiled_insertions = insertion_annotator(annotations, intergenic_regions, final_compiled_insertions)
 
     if variables['barcode']:
         barcoded_insertions_final = []
@@ -213,34 +190,33 @@ def extractor():
     insertion_demultiplexer(final_compiled_insertions)
         
     q = plotter(insertion_count, f"Unique insertions_{variables['strain']}", variables['directory'])
-    reads = f"""\n    ####  \nALIGNMENT INFO\n    ####  \n\nTotal detected aligned reads: {aligned_reads}\nTotal quality passed reads: {aligned_valid_reads}\nQuality passing Vs. total aligned reads % ratio: {round(aligned_valid_reads/aligned_reads*100,2)}%\n"""
+    reads = f"""\n    ####  \nALIGNMENT INFO\n    ####  \n\nTotal detected aligned reads: {aligned_reads}\nTotal quality passed reads: {aligned_valid_reads}\nQuality passing Vs. total aligned reads % ratio: {round(aligned_valid_reads/aligned_reads*100,2)}%\nReads rejected for clipping at the transposon junction: {junction_clipped_reads}\n"""
     total_insertions_count = f"Number of unique insertions in the library: {len(insertion_count)}\n"
     
     print(f"\n{Fore.YELLOW} -- Library statistics -- {Fore.RESET}\n")
     print(f"{Fore.GREEN} Total aligned reads: {Fore.RESET}{aligned_reads}")
     print(f"{Fore.GREEN} Total quality passed reads: {Fore.RESET}{aligned_valid_reads}")
     print(f"{Fore.GREEN} Quality passing Vs. total aligned reads % ratio: {Fore.RESET}{round(aligned_valid_reads/aligned_reads*100,2)}%")
+    print(f"{Fore.GREEN} Reads rejected for clipping at the transposon junction: {Fore.RESET}{junction_clipped_reads}")
     print(f"{Fore.GREEN} Number of total unique insertions: {Fore.RESET}{len(insertion_count)}")
     print(f"\n{Fore.YELLOW} ---- {Fore.RESET}\n")
     
     with open("{}/library_stats_{}.log".format(variables['directory'],variables['strain']), "w+") as current:
         current.write(reads+q+total_insertions_count)
 
-def annotation_processer(annotations_dict, insertion_count_filtered):
-
-    if variables['read_threshold']:
-        insertion_count_filtered=dict_filter(insertion_count_filtered,
-                                             variables['read_value'])
-
-    return insertion_annotator(annotations_dict, insertion_count_filtered)
-
 def annotation_ETL():
+    ''' Returns the annotated features, the contig lengths and the contig sequences.
+    The genome fasta (the alignment reference) takes precedence when available. '''
 
-    if (variables['annotation_file'].endswith(".gb")) or (variables['annotation_file'].endswith(".gbk")):
-        return gene_parser_genbank()
-        
-    elif variables['annotation_file'].endswith(".gff"):
-        return gene_parser_gff()
+    fasta = variables.get('fasta')
+    fasta = fasta if fasta and os.path.isfile(fasta) else None
+    features, contig_lengths, sequences = load_features(variables['annotation_file'], fasta)
+
+    if not contig_lengths:
+        colourful_errors("FATAL","No contig names and sizes were found in the annotation or fasta files. Please check the files.")
+        exit()
+
+    return features, contig_lengths, sequences
 
 def dict_filter(dictionary,read_cut):
     for key in list(dictionary):
@@ -251,124 +227,104 @@ def dict_filter(dictionary,read_cut):
 def barcode_demultiplexer(insertion_count):    
     insertions2barcode,barcoded2insertions = [],[]
 
-    for key in insertion_count: 
-        barcodes,reads = '',0
-        for bar,read in insertion_count[key].barcode.items():
-            barcodes += f'{bar}:{read};'
-            reads += read
-            barcoded2insertions.append([bar] + \
-                                       [read] + \
-                                       [insertion_count[key].contig] + \
-                                       [insertion_count[key].local] + \
-                                       [insertion_count[key].orientation] + \
-                                       [insertion_count[key].count] + \
-                                       [insertion_count[key].mapQ] + \
-                                       [insertion_count[key].name] + \
-                                       [insertion_count[key].product] + \
-                                       [insertion_count[key].gene_orient] + \
-                                       [insertion_count[key].relative_gene_pos])
-    
-        insertions2barcode.append([insertion_count[key].contig] + \
-                          [insertion_count[key].local] + \
-                          [insertion_count[key].orientation] + \
-                          [insertion_count[key].count] + \
-                          [insertion_count[key].mapQ] + \
-                          [insertion_count[key].name] + \
-                          [insertion_count[key].product] + \
-                          [insertion_count[key].gene_orient] + \
-                          [insertion_count[key].relative_gene_pos] + \
-                          [len(insertion_count[key].barcode)] + \
-                          [reads] + \
-                          [barcodes])
+    for key in insertion_count:
+        insertion = insertion_count[key]
+        barcodes = ''.join(f'{bar}:{read};' for bar,read in insertion.barcode.items())
+        reads = sum(insertion.barcode.values())
+        # one row per feature containing the insertion (overlapping genes each get it)
+        for name, product, gene_orient, relative_gene_pos in insertion.annotation_rows():
+            for bar,read in insertion.barcode.items():
+                barcoded2insertions.append([bar] + \
+                                           [read] + \
+                                           [insertion.contig] + \
+                                           [insertion.local] + \
+                                           [insertion.orientation] + \
+                                           [insertion.count] + \
+                                           [insertion.mapQ] + \
+                                           [name] + \
+                                           [product] + \
+                                           [gene_orient] + \
+                                           [relative_gene_pos])
+
+            insertions2barcode.append([insertion.contig] + \
+                              [insertion.local] + \
+                              [insertion.orientation] + \
+                              [insertion.count] + \
+                              [insertion.mapQ] + \
+                              [name] + \
+                              [product] + \
+                              [gene_orient] + \
+                              [relative_gene_pos] + \
+                              [len(insertion.barcode)] + \
+                              [reads] + \
+                              [barcodes])
 
     return barcoded2insertions,insertions2barcode
 
-def insertion_annotator(annotations_dict, insertion_count):
+def insertion_annotator(annotations, intergenic_regions, insertion_count):
+    ''' Tags each insertion with every annotated feature containing it, so an
+    insertion inside overlapping genes counts for each of them. Insertions in no
+    gene are tagged with the intergenic region containing them, if any. Uses
+    sorted positions per contig, so the cost scales with genes + insertions. '''
 
-    for gene_info in annotations_dict.values():
+    by_contig = {}
+    for insertion in insertion_count.values():
+        by_contig.setdefault(insertion.contig, []).append(insertion)
+    position_index = {}
+    for contig, contig_insertions in by_contig.items():
+        contig_insertions.sort(key=lambda i: int(i.local))
+        position_index[contig] = (np.array([int(i.local) for i in contig_insertions]), contig_insertions)
+
+    def insertions_within(contig, start, end):
+        if contig not in position_index:
+            return []
+        positions, contig_insertions = position_index[contig]
+        return contig_insertions[np.searchsorted(positions, start, "left"):np.searchsorted(positions, end, "right")]
+
+    for gene_info in annotations:
         start, end, orientation = gene_info["start"], gene_info["end"], gene_info["orientation"]
+        size = gene_info["domain_size"] or 1
 
-        for insertion in insertion_count.values():
-            if insertion.contig == gene_info["contig"]:
-                local_pos = int(insertion.local)
-                if start <= local_pos <= end:
-                    insertion.name = gene_info["gene"]
-                    insertion.product = gene_info["product"]
-                    insertion.gene_orient = orientation
+        for insertion in insertions_within(gene_info["contig"], start, end):
+            relative_pos = (int(insertion.local) - start) / size
+            insertion.annotations.append((gene_info["gene"], gene_info["product"], orientation,
+                                          1 - relative_pos if orientation == "-" else relative_pos))
 
-                    relative_pos = (local_pos - start) / gene_info["domain_size"]
-                    insertion.relative_gene_pos = 1 - relative_pos if orientation == "-" else relative_pos
+    # intergenic regions never overlap genes; insertions in a gene keep only their gene(s)
+    for ir, (start, end, size, contig) in intergenic_regions.items():
+        for insertion in insertions_within(contig, start, end):
+            if not insertion.annotations:
+                insertion.annotations.append((ir, None, None, (int(insertion.local) - start) / size))
 
     return insertion_count
 
-def gene_parser_genbank():
-
-    contigs = {}
-    genes = {}
-    for rec in SeqIO.parse(variables['annotation_file'], "gb"):
-        for feature in rec.features:
-            if feature.type != 'source':
-                gene_info = gb_parser(feature)
-
-                if gene_info:
-                    gene_info["contig"] = rec.id
-                    gene_key = ((gene_info["start"], gene_info["end"], gene_info["orientation"], gene_info["gene"], rec.id))
-                    genes[gene_key] = gene_info
-
-        contigs[rec.id] = len(rec.seq)
-
-    if not contigs:
-        colourful_errors("FATAL","No headers with contig names and sizes were found in the genbank file. Please check the file.")
-        exit()
-
-    return genes,contigs
-
-def gene_parser_gff():
-    
-    contigs = {}
-    genes = {}
-    with open(variables['annotation_file']) as current:
-        for line in current:
-            line = line.split('\t')
-            gene_info = gff_parser(line)
-
-            if gene_info:
-                gene_key = ((gene_info["start"], gene_info["end"], gene_info["orientation"], gene_info["gene"], gene_info["contig"]))
-                genes[gene_key] = gene_info
-
-            if "sequence-region" in line[0]:
-                line = line[0].split(" ")
-                contigs[line[-3]] = int(line[-1][:-1])
-
-    if not contigs:
-        colourful_errors("FATAL","No headers with contig names and sizes were found in the GFF file. Please check the headers of the example gff file at github for reference.")
-        exit()
-    
-    return genes,contigs
-
 def insertion_demultiplexer(dictionary):
-    
+
+    unique_insertions = sorted(dictionary.values(), key=lambda i: (i.contig, int(i.local)))
+
     insertions = []
-    for key in dictionary:
-        insertions.append([dictionary[key].contig] + \
-                          [dictionary[key].local] + \
-                          [dictionary[key].orientation] + \
-                          [dictionary[key].seq] + \
-                          [dictionary[key].count] + \
-                          [dictionary[key].mapQ] + \
-                          [dictionary[key].name] + \
-                          [dictionary[key].product] + \
-                          [dictionary[key].gene_orient] + \
-                          [dictionary[key].relative_gene_pos])
+    for insertion in unique_insertions:
+        # one row per feature containing the insertion (overlapping genes each get it)
+        for name, product, gene_orient, relative_gene_pos in insertion.annotation_rows():
+            insertions.append([insertion.contig] + \
+                              [insertion.local] + \
+                              [insertion.orientation] + \
+                              [insertion.seq] + \
+                              [insertion.count] + \
+                              [insertion.mapQ] + \
+                              [name] + \
+                              [product] + \
+                              [gene_orient] + \
+                              [relative_gene_pos])
 
-    insertions.sort(key=lambda x: (x[0], int(x[1])))
-
+    # bedgraph is 0-based, half-open: the 1-based position p spans [p-1, p)
     bedgraph_plus,bedgraph_minus = "",""
-    for key in insertions:
-        if key[2] == "+":
-            bedgraph_plus += f"{key[0]}\t{key[1]}\t{int(key[1])+1}\t{key[4]}\n"
+    for insertion in unique_insertions:
+        line = f"{insertion.contig}\t{int(insertion.local)-1}\t{insertion.local}\t{insertion.count}\n"
+        if insertion.orientation == "+":
+            bedgraph_plus += line
         else:
-            bedgraph_minus += f"{key[0]}\t{key[1]}\t{int(key[1])+1}\t{key[4]}\n"
+            bedgraph_minus += line
 
     insertions.insert(0,["#Contig"] + ["position"] + ["Orientation"] + \
                         ["Transposon chromosome Border Sequence"] + ["Read Counts"] + \

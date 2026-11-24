@@ -25,6 +25,7 @@ setup(
                            "pandas >= 2.2.0", 
                            "numba",
                            "biopython >= 1.83",
+                           "bcbio-gff >= 0.7.1",
                            "datetime >= 5.4",
                            "argparse >= 1.4.0",
                            "regex >= 2023.12.25",

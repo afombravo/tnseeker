@@ -5,8 +5,8 @@ import matplotlib
 import seaborn as sns
 from matplotlib.lines import Line2D
 import sys
-from Bio import SeqIO
-from tnseeker.extras.helper_functions import variables_parser,adjust_spines,gb_parser,gff_parser
+import os
+from tnseeker.extras.helper_functions import variables_parser,adjust_spines,load_features
 
 """ The script visualizes the distribution of insertions 
     in a genomic dataset. It processes the input data, processes genomic annotations, 
@@ -24,29 +24,14 @@ def main(argv):
 
 def get_gene_len():
     
-    gene_l = {}
-    genome_seq={}
-    if variables["annotation_type"] == "gb":
-        for rec in SeqIO.parse(variables['annotation_file'], "gb"):
-            genome_seq[rec.id] = len(rec.seq)
-            for feature in rec.features:
-                if feature.type != 'source':
-                    gene_info = gb_parser(feature)
-                    if gene_info:
-                        if gene_info['gene'] not in gene_l:
-                            gene_l[gene_info["gene"]] = gene_info["end"] - gene_info["start"]
-                    
-    else:
-        with open(variables["annotation_file"]) as current:
-            for line in current:
-                line = line.split('\t')
-                gene_info = gff_parser(line)
-                if gene_info:
-                    gene_l[gene_info["gene"]] = gene_info["end"] - gene_info["start"]
+    fasta = variables.get('fasta')
+    fasta = fasta if fasta and os.path.isfile(fasta) else None
+    features, genome_seq, _ = load_features(variables['annotation_file'], fasta)
 
-                if "sequence-region" in line[0]:
-                    line = line[0].split(" ")
-                    genome_seq[line[-3]] = int(line[-1][:-1])
+    gene_l = {}
+    for gene_info in features:
+        if gene_info['gene'] not in gene_l:
+            gene_l[gene_info["gene"]] = gene_info["end"] - gene_info["start"]
 
     return gene_l,genome_seq
 
@@ -114,24 +99,16 @@ def barcodes_per_gene(dict_df):
     
 def plotter(genome_seq):
 
-    entry = []
-    with open(f'{variables["directory"]}/all_insertions_{variables["strain"]}.csv') as current:
-        for line in current:
-            line = line.strip().split(",")
-            if '#' not in line[0]:
-                orientation = 0.82
-                if line[2] == '+':
-                    orientation = 0.25
-                entry.append([line[0], int(line[1]), orientation, float(line[4])])
-
-    entry = sorted(entry, key=lambda x: x[0])
+    insertions = pd.read_csv(f'{variables["directory"]}/all_insertions_{variables["strain"]}.csv')
+    # an insertion inside overlapping genes has one row per gene; plot each insertion once
+    insertions = insertions.drop_duplicates(subset=['#Contig', 'position', 'Orientation'])
 
     df = pd.DataFrame({
-        'contig': [n[0] for n in entry],
-        'position': [n[1] for n in entry],
-        'orientation': [n[2] for n in entry],
-        'reads': [n[3] for n in entry]
-    })
+        'contig': insertions['#Contig'].astype(str),
+        'position': insertions['position'].astype(int),
+        'orientation': np.where(insertions['Orientation'] == '+', 0.25, 0.82),
+        'reads': insertions['Read Counts'].astype(float)
+    }).sort_values('contig', kind='stable').reset_index(drop=True)
 
     cmap = matplotlib.colormaps['jet']
 
