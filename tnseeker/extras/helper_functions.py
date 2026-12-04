@@ -515,6 +515,12 @@ def inter_gene_annotater(features, contig_lengths, intergenic_size_cutoff):
 
     return ir_annotation
 
+# header of all_insertions_<name>.csv (one row per insertion per feature containing it; intergenic rows have an
+# empty "Gene Orientation"; the relative position is measured from the gene's 5' end). Other packages read "Read Counts",
+# "Gene Name" and "Relative Position in Gene (0-1)" by name: renaming one breaks them.
+INSERTION_COLUMNS = ["#Contig", "position", "Orientation", "Read Counts", "Average mapQ across reads",
+                     "Gene Name", "Gene Product", "Gene Orientation", "Relative Position in Gene (0-1)"]
+
 CIGAR_PATTERN = re.compile(r"(\d+)([MIDNSHP=X])")
 REFERENCE_CONSUMING = set("MDN=X")
 
@@ -536,6 +542,9 @@ def transposon_read(flag, paired_end):
     return bool(flag & FLAG_READ1) if paired_end else not flag & FLAG_PAIRED
 
 
+# Other packages parse their alignments with bowtie2parser: keep the import path (tnseeker.extras.helper_functions), the
+# three arguments and the keys "aligned_valid_reads", "aligned_reads", "local", "orientation" and "contig" stable;
+# changing them breaks those packages, possibly without an error
 def bowtie2parser(sam, mapq, paired_end):
     """
     Parse one SAM alignment line and locate the transposon junction.

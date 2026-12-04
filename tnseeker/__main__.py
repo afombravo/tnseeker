@@ -283,6 +283,9 @@ def test_functionalities():
     print("\n")
 
 
+# Other packages run the tnseeker command (`tnseeker -n ... -r ... -a ... -T ... --no-essentiality`, with the mismatches,
+# --min-phred, --min-quality, --intergenic-margin, -p, and -2 or -g when needed) and read ./NAME/all_insertions_NAME.csv: renaming one
+# of these options or moving that file breaks them
 def argument_parser():
     ''' The command-line arguments. Short single-letter switches for the inputs
     and the most used settings, long ones (whole words) for all. Long switches

@@ -15,7 +15,7 @@ Tnseeker is a pipeline for transposon insertion sequencing (Tn-Seq) analysis. St
 3. maps every transposon insertion to the annotated genes, and inferred intergenic regions (GenBank or GFF annotation);
 4. infers which genes are essential.
 
-Tnseeker sets its essentiality calling thresholds automatically from the data, using genes known to be essential across different bacteria as a reference, so little parameter tuning is needed. It works with any transposon (Tn5, Himar1, etc) and automatically adapts to the inherent noise of tnseq.
+Tnseeker sets its essentiality calling thresholds automatically from the data, using genes known to be essential across different bacteria as a reference, so little parameter tuning is needed. It works with any transposon (Tn5, Himar1, etc...) and automatically adapts to the inherent noise of tnseq.
 
 Tnseeker is under active development. Please report bugs or unexpected behaviour on the [issue tracker](https://github.com/afombravo/tnseeker/issues).
 
@@ -75,6 +75,16 @@ docker run --rm -v "/path/to/my_run:/data" afombravo/tnseeker:latest \
 ## Installation
 Tnseeker needs Python 3.10 or newer, bowtie2 and BLAST+. The Singularity and Docker images contain everything; with pip you install bowtie2 and BLAST+ yourself.
 
+Tnseeker runs on Linux. Which way in to use on each system:
+
+| System | How to run tnseeker |
+|---|---|
+| Linux (workstation or HPC cluster) | Singularity / Apptainer, Docker, or pip |
+| Windows | Docker Desktop, or pip inside WSL2 (a Linux system within Windows) |
+| macOS | Docker Desktop |
+
+On Windows and macOS the container is the Linux system, so the Docker commands in this README work as written. A direct `pip install` on Windows or macOS is not supported.
+
 ### Singularity / Apptainer (HPC)
 The most common way to run tnseeker, also on clusters where Docker is not available.
 1. Install Singularity (or Apptainer), if your cluster does not provide it already (check with `singularity --version`, or `module avail`), for example with conda:
@@ -118,7 +128,7 @@ All files tnseeker needs (reads, annotation and genome) must be inside the folde
 To update to the latest version, run `docker pull afombravo/tnseeker:latest` again.
 
 ### pip
-Install bowtie2 and BLAST+ so that they can be called from the terminal, for example on Debian/Ubuntu:
+Linux only (on Windows, inside WSL2). Install bowtie2 and BLAST+ so that they can be called from the terminal, for example on Debian/Ubuntu:
 ```bash
 apt update
 apt install bowtie2 ncbi-blast+
@@ -270,7 +280,16 @@ Run `tnseeker -h` to see all arguments.
 
 ---
 ## Run time
-As a rough guide, an *E. coli* library with about 40 million reads takes around one hour with 11 threads (`-p 11`), most of it for read trimming and alignment. Run time grows with the number of reads and shrinks with more threads.
+As a rough guide, here is the bundled test library (`tnseeker --test`: *E. coli*, 219,737 single-end reads) on Linux with 11 threads (`-p 11`):
+
+| Step | Time |
+|---|---|
+| Read processing (trimming, alignment and parsing the alignments) | about 4 seconds: roughly 20 microseconds per read, or 50,000 reads per second |
+| Annotating the insertions | about 12 seconds |
+| Essentiality analysis of the 152,637 insertions found | about 1.5 minutes |
+| Whole run | under 2 minutes |
+
+Read processing grows with the number of reads and shrinks with more threads. The essentiality analysis depends on the number of insertions and the size of the genome, not on the number of reads, so for small and medium libraries it takes most of the run.
 
 ---
 ## License and citation

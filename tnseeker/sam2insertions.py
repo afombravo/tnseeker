@@ -1,7 +1,7 @@
 import collections
 import numpy as np
 import os
-from tnseeker.extras.helper_functions import colourful_errors,csv_writer,variables_parser,load_features,inter_gene_annotater,bowtie2parser,transposon_read,unique_read_windows,min_map_length,record_setting
+from tnseeker.extras.helper_functions import colourful_errors,csv_writer,variables_parser,load_features,inter_gene_annotater,bowtie2parser,transposon_read,unique_read_windows,min_map_length,record_setting,INSERTION_COLUMNS
 from matplotlib import pyplot as plt
 from colorama import Fore
 import sys
@@ -247,7 +247,7 @@ def ambiguous_reads_writer(ambiguous_count):
     ''' Writes ambiguous_insertions_NAME.csv: reads rejected due to either
     multi-mapping or low MAPQ threshold, per junction position and orientation. '''
     rows = sorted(([contig, int(local), orientation, reads] for (contig, local, orientation), reads in ambiguous_count.items()),
-                  key=lambda x: (x[0], x[1]))
+                  key=lambda x: (x[0], x[1], x[2]))
     csv_writer(os.path.join(variables['directory'], f"ambiguous_insertions_{variables['name']}.csv"),
                [["#Contig", "position", "Orientation", "Reads"]] + rows)
     colourful_errors("INFO", f"Reads rejected as multi-mapping or low quality: {sum(ambiguous_count.values())}.")
@@ -380,7 +380,9 @@ def insertion_annotator(annotations, intergenic_regions, insertion_count):
 
 def insertion_demultiplexer(dictionary):
 
-    unique_insertions = sorted(dictionary.values(), key=lambda i: (i.contig, int(i.local)))
+    # sorted on the whole key, orientation included, so that the rows come out in the same order on every run
+    # (bowtie2's threads write the alignments, and so fill the dictionary, in no fixed order)
+    unique_insertions = sorted(dictionary.values(), key=lambda i: (i.contig, int(i.local), i.orientation))
 
     insertions = []
     for insertion in unique_insertions:
@@ -402,10 +404,8 @@ def insertion_demultiplexer(dictionary):
         bedgraph["+" if insertion.orientation == "+" else "-"].append(
             f"{insertion.contig}\t{int(insertion.local)-1}\t{insertion.local}\t{insertion.count}\n")
 
-    insertions.insert(0,["#Contig"] + ["position"] + ["Orientation"] + ["Read Counts"] + \
-                        ["Average mapQ across reads"] + ["Gene Name"] + ["Gene Product"] + \
-                        ["Gene Orientation"] + ["Relative Position in Gene (0-1)"])
-    
+    insertions.insert(0, INSERTION_COLUMNS)
+
     output_file_path = os.path.join(variables['directory'], f"all_insertions_{variables['name']}.csv") #all the unique insertions
     csv_writer(output_file_path,insertions)
 

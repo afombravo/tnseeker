@@ -5,7 +5,7 @@ this_directory = path.abspath(path.dirname(__file__))
 with open(path.join(this_directory, 'README.md'), encoding='utf-8') as f:
     long_description = f.read()
 
-VERSION = '1.2.1.dev11'
+VERSION = '2.0.0'
 DESCRIPTION = 'TnSeeker'
 
 setup(
@@ -27,7 +27,7 @@ setup(
                            "scipy >= 1.12.0",
                            "statsmodels >= 0.14.1",
                            "colorama",
-                           "fast2q >= 3.0",  # seq2bin reads bytes and, with strict=False, any read character
+                           "fast2q >= 3.0.1, < 4",  # seq2bin, border_finder and sequence_tinder documented and kept stable within 3.x
                            "isal"],
         python_requires=">=3.10",  # as fast2q 3
         
