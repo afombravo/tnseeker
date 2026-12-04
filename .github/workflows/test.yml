@@ -1,53 +1,204 @@
-name: Publish TnSeeker
+name: Tests & Publish
+
+# Every push and pull request runs the bundled test library (tnseeker --test: bowtie2, BLAST+ and the whole
+# pipeline) on Python 3.10 to 3.14.
+# A push to main whose tests all pass, with a new version in setup.py, then publishes, in order:
+#   1. PyPI;
+#   2. the GitHub release vX.Y.Z (notes taken from that version's section of CHANGELOG.md, or GitHub's own
+#      summary when there is none);
+#   3. the Docker images X.Y.Z and latest (Docker Hub, once DOCKER_USERNAME/DOCKER_PASSWORD are set, and
+#      ghcr.io), once the bundled test library has run inside the image. A step that fails stops the ones
+#      after it, so Docker never gets ahead of PyPI.
+# Pre-release versions (e.g. 1.2.1.dev12, 1.3.0rc1) are published as such: on PyPI (pip installs them only
+# with --pre), as a GitHub pre-release and as the Docker tag X.Y.Z.devN, never as latest.
+# Pushes to main without a new version publish nothing.
+# Pull requests also check that the package and the Docker image build, and run the test library in the
+# image, without publishing.
 
 on:
   push:
   pull_request:
-  release:
-    types: [created]
 
 jobs:
-
-  publish:
-    name: Build and publish to PyPI and Docker
-    if: github.event_name == 'release'
+  test:
+    name: Test library (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-
-    env:
-      TWINE_USERNAME: __token__
-      TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
-      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
-      IMAGE_NAME: afombravo/tnseeker
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
 
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v5
       with:
-        python-version: '3.X'
+        python-version: ${{ matrix.python-version }}
 
-    - name: Install build dependencies
+    - name: Install bowtie2 and BLAST+
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y bowtie2 ncbi-blast+
+
+    - name: Install the tnseeker package
       run: |
         python -m pip install --upgrade pip
-        pip install build twine
+        python -m pip install .
 
-    - name: Build the Python package
-      run: python -m build
+    - name: Run the bundled test library
+      working-directory: ${{ runner.temp }}
+      run: tnseeker --test
+
+  publish:
+    name: Publish (PyPI, GitHub release, Docker)
+    needs: test
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write   # create the GitHub release and its tag
+      packages: write   # push the image to ghcr.io
+      id-token: write   # sign the images (cosign)
+    env:
+      PUBLISH: ${{ github.event_name == 'push' }}   # false for pull requests: build and check only
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Check whether this version is new
+      id: version
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        version=$(sed -n "s/^VERSION = ['\"]\(.*\)['\"]/\1/p" setup.py)
+        if [ -z "$version" ]; then echo "::error::setup.py has no VERSION = '...' line"; exit 1; fi
+        if curl -sf -o /dev/null "https://pypi.org/pypi/tnseeker/$version/json"; then pypi_new=false; else pypi_new=true; fi
+        if gh release view "v$version" > /dev/null 2>&1; then release_new=false; else release_new=true; fi
+        if [ "$pypi_new" = true ] || [ "$release_new" = true ]; then new=true; else new=false; fi
+        # dev, alpha, beta and release-candidate versions (PEP 440) never become "latest"
+        if echo "$version" | grep -Eq '(a|b|rc)[0-9]+|dev'; then prerelease=true; else prerelease=false; fi
+        # Docker images are published only together with a new version
+        if [ "$PUBLISH" = true ] && [ "$new" = true ]; then docker_push=true; else docker_push=false; fi
+        echo "Version $version - new on PyPI: $pypi_new; new GitHub release: $release_new; pre-release: $prerelease; Docker push: $docker_push"
+        {
+          echo "version=$version"
+          echo "pypi_new=$pypi_new"
+          echo "release_new=$release_new"
+          echo "new=$new"
+          echo "prerelease=$prerelease"
+          echo "docker_push=$docker_push"
+        } >> "$GITHUB_OUTPUT"
+
+    # ---- PyPI ----
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.x'
+
+    - name: Build and check the package
+      run: |
+        python -m pip install --upgrade pip build twine
+        python -m build
+        twine check --strict dist/*
 
     - name: Publish to PyPI
+      if: env.PUBLISH == 'true' && steps.version.outputs.pypi_new == 'true'
+      env:
+        TWINE_USERNAME: __token__
+        TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
       run: twine upload dist/*
 
-    - name: Log in to Docker Hub
-      run: echo "${DOCKER_PASSWORD}" | docker login -u "${DOCKER_USERNAME}" --password-stdin
+    # ---- GitHub release ----
+    - name: Create the GitHub release
+      if: env.PUBLISH == 'true' && steps.version.outputs.release_new == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ steps.version.outputs.version }}
+        PRERELEASE: ${{ steps.version.outputs.prerelease }}
+      run: |
+        # Release notes: the "## <version>" section of CHANGELOG.md (GitHub's own summary if there is none)
+        awk -v heading="## $VERSION" '$0 == heading {found = 1; next} found && /^## / {exit} found' CHANGELOG.md > notes.md 2>/dev/null || true
+        if [ -s notes.md ]; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+        if [ "$PRERELEASE" = true ]; then kind=(--prerelease); else kind=(); fi
+        gh release create "v$VERSION" --target "$GITHUB_SHA" --title "tnseeker $VERSION" "${notes[@]}" "${kind[@]}"
 
-    - name: Build Docker image
-      run: docker build -t $IMAGE_NAME:latest .
+    # ---- Docker (pull requests: build and test only; main: also push, only with a new version) ----
+    - name: Set up Docker Buildx
+      if: github.event_name == 'pull_request' || steps.version.outputs.docker_push == 'true'
+      uses: docker/setup-buildx-action@f95db51fddba0c2d1ec667646a06c2ce06100226 # v3.0.0
 
-    - name: Push Docker image
-      run: docker push $IMAGE_NAME:latest
+    - name: Build the Docker image
+      if: github.event_name == 'pull_request' || steps.version.outputs.docker_push == 'true'
+      uses: docker/build-push-action@0565240e2d4ab88bba5387d719585280857ece09 # v5.0.0
+      with:
+        context: .
+        load: true
+        tags: tnseeker:test
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
 
-    - name: Log out from Docker Hub
-      run: docker logout
+    - name: Run the bundled test library in the Docker image
+      if: github.event_name == 'pull_request' || steps.version.outputs.docker_push == 'true'
+      run: docker run --rm -v "$RUNNER_TEMP:/data" tnseeker:test tnseeker --test
+
+    - name: Install cosign
+      if: steps.version.outputs.docker_push == 'true'
+      uses: sigstore/cosign-installer@v3.3.0
+      with:
+        cosign-release: 'v2.2.2'
+
+    - name: Log into ghcr.io
+      if: steps.version.outputs.docker_push == 'true'
+      uses: docker/login-action@343f7c4344506bcbf9b4de18042ae17996df046d # v3.0.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Log into Docker Hub
+      if: steps.version.outputs.docker_push == 'true' && env.DOCKER_USERNAME != ''
+      uses: docker/login-action@343f7c4344506bcbf9b4de18042ae17996df046d # v3.0.0
+      with:
+        username: ${{ env.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_PASSWORD }}
+
+    - name: Docker image names and tags
+      if: steps.version.outputs.docker_push == 'true'
+      id: meta
+      uses: docker/metadata-action@96383f45573cb7f253c731d3b3ab81c87ef81934 # v5.0.0
+      with:
+        # Docker Hub (<username>/tnseeker, which the README refers to) when its secrets are set; ghcr.io always
+        images: |
+          name=docker.io/${{ env.DOCKER_USERNAME || 'unset' }}/tnseeker,enable=${{ env.DOCKER_USERNAME != '' }}
+          ghcr.io/${{ github.repository }}
+        # X.Y.Z always; latest only for a release version (not for dev / alpha / beta / rc versions)
+        tags: |
+          type=raw,value=${{ steps.version.outputs.version }}
+          type=raw,value=latest,enable=${{ steps.version.outputs.prerelease == 'false' }}
+        flavor: |
+          latest=false
+
+    - name: Push the Docker image
+      if: steps.version.outputs.docker_push == 'true'
+      id: build-and-push
+      uses: docker/build-push-action@0565240e2d4ab88bba5387d719585280857ece09 # v5.0.0
+      with:
+        context: .
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha   # the image built and tested above
+        cache-to: type=gha,mode=max
+
+    - name: Sign the published Docker images
+      if: steps.version.outputs.docker_push == 'true'
+      env:
+        TAGS: ${{ steps.meta.outputs.tags }}
+        DIGEST: ${{ steps.build-and-push.outputs.digest }}
+      run: echo "${TAGS}" | xargs -I {} cosign sign --yes {}@${DIGEST}

@@ -1,19 +1,21 @@
-# Use an official Python runtime as a parent image
 FROM python:3.10
 
-# Set the working directory in the container
-WORKDIR /data
+LABEL maintainer="Afonso M. Bravo"
+LABEL description="tnseeker: transposon insertion sequencing (Tn-seq) analysis, from reads to insertions and gene essentiality"
 
-# Install system dependencies
 RUN apt-get update && \
-    apt-get install -y ncbi-blast+ && \
-    apt-get install -y bowtie2 && \
+    apt-get install -y ncbi-blast+ bowtie2 && \
     rm -rf /var/lib/apt/lists/*
 
-# Copy the current directory contents into the container at /app
-COPY . /data
+# Installs tnseeker from this copy of the repository, so the image always matches its source.
+COPY . /tmp/tnseeker
+RUN python -m pip install --no-cache-dir --upgrade pip && \
+    python -m pip install --no-cache-dir /tmp/tnseeker && \
+    rm -rf /tmp/tnseeker
 
-# Install tnseeker from PyPI
-RUN pip install tnseeker
+# ignore packages in the user's ~/.local (Singularity mounts the home folder): they would
+# override the image's own numpy, pandas, ...
+ENV PYTHONNOUSERSITE=1
 
+WORKDIR /data
 CMD ["bash"]

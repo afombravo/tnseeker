@@ -1,11 +1,14 @@
+import collections
 import multiprocessing
 from datetime import datetime
 from colorama import Fore
 import csv
 import subprocess
 import os
+import sys
 import glob
 import re
+import numpy as np
 from Bio import SeqIO
 
 def cpu():
@@ -52,7 +55,9 @@ def colourful_errors(warning_type, error):
 
 def csv_writer(output_file_path,output_file):
     """
-    Write a list of rows to a CSV file.
+    Write a list of rows to a CSV file. It is written under another name and
+    renamed when complete, so that a run stopped half way never leaves a file
+    that a later run would take as finished (e.g. all_insertions_NAME.csv).
 
     Parameters
     ----------
@@ -65,57 +70,58 @@ def csv_writer(output_file_path,output_file):
     -------
     None
     """
-    with open(output_file_path, "w", newline='') as output:
-        writer = csv.writer(output)
-        writer.writerows(output_file)
+    with open(output_file_path + ".part", "w", newline='') as output:
+        csv.writer(output).writerows(output_file)
+    os.replace(output_file_path + ".part", output_file_path)
 
-def subprocess_cmd(command):
+def subprocess_cmd(command, log_path=None):
     """
-    Run a command using subprocess and return the output.
+    Run an external program (bowtie2, BLAST); stop the run with an explanation
+    when it is missing or fails, instead of failing later on its missing output.
 
     Parameters
     ----------
     command : list
-        List of command-line arguments.
+        Program and its arguments.
+    log_path : str, optional
+        File receiving the program's messages (stderr), e.g. bowtie2's
+        alignment summary; by default they are shown on screen.
 
     Returns
     -------
-    str
-        Output of the command if successful, or error message if failed.
+    bytes
+        What the program wrote to stdout.
     """
     try:
-        return subprocess.check_output(command)
-    except subprocess.CalledProcessError as e:
-        return e.output.decode()
+        if log_path is None:
+            return subprocess.run(command, stdout=subprocess.PIPE, check=True).stdout
+        with open(log_path, "w") as log:
+            return subprocess.run(command, stdout=subprocess.PIPE, stderr=log, check=True).stdout
+    except FileNotFoundError:
+        colourful_errors("FATAL", f"{command[0]} was not found. Check that it is installed and on the PATH.")
+    except subprocess.CalledProcessError as error:
+        where = f" (see {log_path})" if log_path else " (see the messages above)"
+        colourful_errors("FATAL", f"{command[0]} failed with exit status {error.returncode}{where}.")
+    sys.exit(1)
     
-def file_finder(folder, ext, search_term = None):
+def file_finder(folder, patterns):
     """
-    Find files in a given folder with specific extensions and an optional search term.
+    Files of a folder matching any of the glob patterns (e.g. ["*.gz"]),
+    sorted by name, so that they are always processed in the same order.
 
     Parameters
     ----------
     folder : str
         Path to the folder to search.
-    ext : list
-        List of file extensions to look for.
-    search_term : str, optional
-        Substring to filter filenames (default is None).
+    patterns : list
+        Glob patterns of the file names.
 
     Returns
     -------
-    list or str
-        List of matching file paths or a single file path if search_term is specified.
+    list
+        Matching file paths.
     """
-    pathing = []
-    for exten in ext:
-        for filename in glob.glob(os.path.join(folder, exten)):
-            if search_term is None:
-                pathing.append(filename) 
-            else:
-                find = filename.find(search_term) 
-                if find != -1: 
-                    return filename
-    return pathing
+    return sorted({path for pattern in patterns for path in glob.glob(os.path.join(folder, pattern))})
 
 def variables_parser(var_file):
     """
@@ -134,9 +140,17 @@ def variables_parser(var_file):
     variables = {}
     with open(var_file) as current:
         for line in current:
-            key,value = line[:-1].split(" : ")
-            variables[key] = value
+            key, value = line.rstrip("\r\n").split(" : ", 1)
+            variables[setting_name(key)] = value
     return variables
+
+
+def setting_name(key):
+    """
+    Name of a setting as written in cmd_input.txt, without anything written
+    after it in brackets (older versions added the command-line switch there).
+    """
+    return key.split(" (")[0].strip()
 
 def adjust_spines(ax, spines,x,y):
     """
@@ -171,8 +185,8 @@ def adjust_spines(ax, spines,x,y):
 # Genome annotation loading
 # ------------------------------------------------------------------------------
 
-# feature types that describe a whole gene / transcription unit
-GENE_TYPES = {"gene", "pseudogene"}
+# feature types that describe a whole gene / transcription unit (ncRNA_gene: Ensembl)
+GENE_TYPES = {"gene", "pseudogene", "ncRNA_gene"}
 PRODUCT_TYPES = {"CDS", "tRNA", "rRNA", "tmRNA", "ncRNA", "misc_RNA", "RNase_P_RNA",
                  "RNase_MRP_RNA", "SRP_RNA", "antisense_RNA", "snRNA", "snoRNA",
                  "lnc_RNA", "mRNA", "transcript", "pseudogenic_transcript",
@@ -182,8 +196,8 @@ IGNORED_TYPES = {"region", "source", "chromosome", "contig", "plasmid", "exon", 
                  "five_prime_UTR", "three_prime_UTR", "sig_peptide", "mat_peptide",
                  "transit_peptide", "propeptide"}
 
-GENBANK_EXTENSIONS = (".gb", ".gbk", ".gbff", ".genbank")
-GFF_EXTENSIONS = (".gff", ".gff3")
+# annotation files whose parsing messages were already shown (see load_features)
+_REPORTED_ANNOTATIONS = set()
 
 
 def _qualifier(feature, key):
@@ -215,15 +229,88 @@ def _resolve_origin_span(start, end, parts, contig_length):
     return pieces[0][0], pieces[0][1], pieces[1]
 
 
+def annotation_format(path):
+    """
+    "GenBank" or "GFF" (GFF3), recognised from the start of the file whatever
+    its extension: a GenBank file starts with a LOCUS line, a GFF3 file with
+    "##gff-version" or, without that header, with lines of 9 tab-separated
+    columns. None for any other file.
+    """
+    with open(path, errors="replace") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("LOCUS"):
+                return "GenBank"
+            if line.startswith("##gff-version"):
+                return "GFF"
+            if line.startswith("#"):
+                continue
+            return "GFF" if len(line.split("\t")) == 9 else None
+    return None
+
+
+def is_fasta(path):
+    """ Whether the file starts (after blank lines) with a FASTA header line. """
+    with open(path, errors="replace") as handle:
+        for line in handle:
+            if line.strip():
+                return line.startswith(">")
+    return False
+
+
 def _read_annotation_records(annotation_file):
-    lowered = str(annotation_file).lower()
-    if lowered.endswith(GENBANK_EXTENSIONS):
+    kind = annotation_format(annotation_file)
+    if kind == "GenBank":
         return list(SeqIO.parse(annotation_file, "genbank"))
-    if lowered.endswith(GFF_EXTENSIONS):
+    if kind == "GFF":
         from BCBio import GFF
         with open(annotation_file) as handle:
             return list(GFF.parse(handle))
-    raise ValueError(f"Unrecognised annotation file extension: {annotation_file}")
+    raise ValueError(f"{annotation_file} is neither a GenBank nor a GFF3 file")
+
+
+def _record_length(record):
+    """ Contig length of an annotation record: its sequence, or the
+    ##sequence-region header of a GFF without sequence (None when unknown). """
+    if record.seq.defined and len(record.seq) > 0:
+        return len(record.seq)
+    regions = [int(r[2]) for r in record.annotations.get("sequence-region", []) if r[0] == record.id]
+    return max(regions) if regions else None
+
+
+def write_annotation_genome(annotation_file, fasta_file):
+    """
+    Writes the genome sequence held by an annotation file (a GenBank file, or a
+    GFF3 file with a ##FASTA section) to fasta_file. Returns the number of
+    contigs written; nothing is written when the annotation has no sequence.
+    """
+    records = [record for record in _read_annotation_records(annotation_file)
+               if record.seq.defined and len(record.seq) > 0]
+    if records:
+        with open(fasta_file, "w") as handle:
+            SeqIO.write([record.upper() for record in records], handle, "fasta")
+    return len(records)
+
+
+def genome_mismatches(annotation_file, fasta_file):
+    """
+    Differences between an annotation and a genome FASTA that would put the
+    annotated features at the wrong positions: annotated contigs missing from
+    the FASTA, and contigs of different lengths. Returns a list of descriptions
+    (empty when they match).
+    """
+    genome = {record.id: len(record.seq) for record in SeqIO.parse(fasta_file, "fasta")}
+    problems = []
+    for record in _read_annotation_records(annotation_file):
+        length = _record_length(record)
+        if record.id not in genome:
+            if record.features:
+                problems.append(f"contig {record.id} of the annotation is not in the genome FASTA")
+        elif length is not None and length != genome[record.id]:
+            problems.append(f"contig {record.id} is {length:,} bp in the annotation but {genome[record.id]:,} bp in the genome FASTA")
+    return problems
 
 
 def load_features(annotation_file, fasta_file=None):
@@ -236,12 +323,15 @@ def load_features(annotation_file, fasta_file=None):
     feature) are merged, so a gene and its CDS give a single entry.
     Whole-sequence descriptors (region/source) and annotation without a
     locus_tag that is not a gene/RNA/CDS (e.g. repeat_region, misc_feature)
-    are ignored.
+    are ignored; the types of the latter are listed on screen, so that a kind
+    of feature left out is noticed. Messages about a file are shown the first
+    time it is read only (a run reads the annotation in several steps).
 
     Parameters
     ----------
     annotation_file : str
-        Path to a .gb/.gbk/.gbff or .gff/.gff3 file.
+        Path to a GenBank or GFF3 file (recognised from its content, see
+        annotation_format).
     fasta_file : str, optional
         Genome FASTA. When given, its sequences take precedence (it is the
         reference the reads were aligned to) and define the contig lengths.
@@ -257,22 +347,31 @@ def load_features(annotation_file, fasta_file=None):
         Contig id -> upper-case sequence, for every contig whose sequence is known.
     """
     records = _read_annotation_records(annotation_file)
+    first_reading = str(annotation_file) not in _REPORTED_ANNOTATIONS
+    _REPORTED_ANNOTATIONS.add(str(annotation_file))
+
+    def report(kind, message):
+        if first_reading:
+            colourful_errors(kind, message)
 
     sequences, contig_lengths = {}, {}
     for rec in records:
-        contig_lengths[rec.id] = len(rec.seq)
+        # without a sequence, BCBio sizes the record to the last feature; the
+        # real length is in the ##sequence-region header (see _record_length)
+        contig_lengths[rec.id] = _record_length(rec) or len(rec.seq)
         if rec.seq.defined and len(rec.seq) > 0:
             sequences[rec.id] = str(rec.seq).upper()
 
     if fasta_file:
         for rec in SeqIO.parse(fasta_file, "fasta"):
             if contig_lengths.get(rec.id) and contig_lengths[rec.id] != len(rec.seq):
-                colourful_errors("WARNING",
+                report("WARNING",
                     f"Contig {rec.id} is {contig_lengths[rec.id]} bp in the annotation but {len(rec.seq)} bp in the fasta. Using the fasta.")
             sequences[rec.id] = str(rec.seq).upper()
             contig_lengths[rec.id] = len(rec.seq)
 
     units = {}  # (contig, unit id) -> list of (feature, start, end)
+    left_out = collections.Counter()  # type -> features without a locus_tag that are not a gene/RNA/CDS
 
     def walk(feature, contig, parent_key):
         locus_tag = _qualifier(feature, "locus_tag")
@@ -281,14 +380,21 @@ def load_features(annotation_file, fasta_file=None):
         if key is None and feature.type in GENE_TYPES | PRODUCT_TYPES:
             own_id = feature.id if feature.id and feature.id != "<unknown id>" else None
             key = (contig, own_id or f"{feature.type}_{start + 1}_{end}")
-        if key is not None and feature.type not in IGNORED_TYPES:
-            units.setdefault(key, []).append((feature, start, end))
+        if feature.type not in IGNORED_TYPES:
+            if key is not None:
+                units.setdefault(key, []).append((feature, start, end))
+            else:
+                left_out[feature.type] += 1
         for sub in getattr(feature, "sub_features", []) or []:
             walk(sub, contig, key)
 
     for rec in records:
         for feature in rec.features:
             walk(feature, rec.id, None)
+    if left_out:
+        report("INFO",
+            "Annotation features left out of the analysis (no locus_tag, and not a gene, RNA or CDS): "
+            + ", ".join(f"{kind} ({n})" for kind, n in left_out.most_common()))
 
     features, wrapped, seen_ids = [], [], {}
     for (contig, unit_id), members in units.items():
@@ -310,6 +416,9 @@ def load_features(annotation_file, fasta_file=None):
         if product is None:
             product = next((_qualifier(m[0], "note") for m in products + gene_level
                             if _qualifier(m[0], "note")), None)
+        if product is None:  # Ensembl: "description" attribute, without its " [Source:...]" suffix
+            product = next((re.sub(r"\s*\[Source:[^\]]*\]$", "", _qualifier(m[0], "description"))
+                            for m in gene_level + products if _qualifier(m[0], "description")), None)
 
         # IDs have to be unique downstream; disambiguate repeated locus tags across contigs
         seen_ids[unit_id] = seen_ids.get(unit_id, 0) + 1
@@ -331,11 +440,11 @@ def load_features(annotation_file, fasta_file=None):
         if not contig_lengths[contig]:
             ends = [f["end"] for f in features if f["contig"] == contig]
             contig_lengths[contig] = max(ends) if ends else 0
-            colourful_errors("WARNING",
+            report("WARNING",
                 f"No length found for contig {contig} (no sequence-region header, sequence or fasta); using the last annotated position.")
 
     if wrapped:
-        colourful_errors("WARNING",
+        report("WARNING",
             f"{len(wrapped)} feature(s) span the contig origin; only their longer part is analysed: {', '.join(wrapped)}")
 
     return features, contig_lengths, sequences
@@ -409,8 +518,25 @@ def inter_gene_annotater(features, contig_lengths, intergenic_size_cutoff):
 CIGAR_PATTERN = re.compile(r"(\d+)([MIDNSHP=X])")
 REFERENCE_CONSUMING = set("MDN=X")
 
+# SAM flag bits
+FLAG_PAIRED, FLAG_UNMAPPED, FLAG_REVERSE, FLAG_READ1 = 0x1, 0x4, 0x10, 0x40
+FLAG_SECONDARY, FLAG_SUPPLEMENTARY = 0x100, 0x800
 
-def bowtie2parser(sam, mapq, flag_list):
+
+def transposon_read(flag, paired_end):
+    """
+    Whether a SAM alignment (flag) is the primary alignment of the read that
+    starts in the transposon: the read of single-end data, or read 1 of
+    paired-end data, however its mate aligned (properly paired, discordant,
+    or not at all). The insertion site is read 1's 5' end, so it does not
+    depend on the mate.
+    """
+    if flag & (FLAG_UNMAPPED | FLAG_SECONDARY | FLAG_SUPPLEMENTARY):
+        return False
+    return bool(flag & FLAG_READ1) if paired_end else not flag & FLAG_PAIRED
+
+
+def bowtie2parser(sam, mapq, paired_end):
     """
     Parse one SAM alignment line and locate the transposon junction.
 
@@ -426,33 +552,36 @@ def bowtie2parser(sam, mapq, flag_list):
         A line from a SAM file split into fields.
     mapq : int
         Minimum mapping quality threshold.
-    flag_list : list
-        [forward flag, reverse flag] of the transposon read
-        ([0, 16] single-end, [99, 83] paired-end read 1).
+    paired_end : bool
+        Paired-end data: the transposon read is read 1 (see transposon_read).
 
     Returns
     -------
     dict
         Empty for headers/unaligned lines. "aligned_reads" is set for every
-        aligned line; "aligned_valid_reads", "local" (1-based junction
-        position, str) and "orientation" for reads passing all filters;
-        "junction_clipped" for reads rejected because of clipping.
+        aligned line. For transposon reads (see transposon_read), "aligned_length"
+        is the reference length of the alignment, and:
+        - "aligned_valid_reads", "local" (1-based junction position, str) and
+          "orientation" for reads passing all filters;
+        - "ambiguous" plus "local"/"orientation" for reads rejected as
+          multi-mapping (XS tag) or below the MAPQ threshold, so that
+          ambiguous reads can be counted per position;
+        - "junction_clipped" for reads rejected because of clipping.
     """
     output = {}
     if sam[0].startswith("@") or len(sam) < 11 or sam[2] == "*":  # headers and unaligned reads
         return output
-
     flag = int(sam[1])
+    if flag & FLAG_UNMAPPED:  # an unaligned mate is listed at its partner's position
+        return output
+
     output["aligned_reads"] = 1
     output["contig"] = sam[2]
     output["flag"] = flag
-    output["cigar"] = sam[5]
-    output["sequence"] = sam[9]
     output["map_quality"] = float(sam[4])
     output["orientation"] = ""
-    multi = any(field.startswith("XS:i:") for field in sam[11:])  # multiple alignments
 
-    if (flag not in flag_list) or multi or (output["map_quality"] < mapq):
+    if not transposon_read(flag, paired_end):
         return output
 
     operations = [(int(length), op) for length, op in CIGAR_PATTERN.findall(sam[5])]
@@ -460,45 +589,124 @@ def bowtie2parser(sam, mapq, flag_list):
         return output
 
     position = int(sam[3])
-    if flag == flag_list[0]:  # transposon read on the forward strand: junction at the leftmost base
-        if operations[0][1] in "SH":
-            output["junction_clipped"] = 1
-            return output
-        output["orientation"] = "+"
-        output["local"] = str(position)
+    reference_length = sum(length for length, op in operations if op in REFERENCE_CONSUMING)
+    output["aligned_length"] = reference_length
+    if not flag & FLAG_REVERSE:  # transposon read on the forward strand: junction at the leftmost base
+        clipped = operations[0][1] in "SH"
+        orientation, local = "+", str(position)
     else:  # reverse strand: junction at the rightmost aligned base
-        if operations[-1][1] in "SH":
-            output["junction_clipped"] = 1
-            return output
-        reference_length = sum(length for length, op in operations if op in REFERENCE_CONSUMING)
-        output["orientation"] = "-"
-        output["local"] = str(position + reference_length - 1)
+        clipped = operations[-1][1] in "SH"
+        orientation, local = "-", str(position + reference_length - 1)
 
+    multi = any(field.startswith("XS:i:") for field in sam[11:])  # multiple alignments
+    if multi or (output["map_quality"] < mapq):
+        if not clipped:
+            output["ambiguous"] = 1
+            output["orientation"], output["local"] = orientation, local
+        return output
+
+    if clipped:
+        output["junction_clipped"] = 1
+        return output
+
+    output["orientation"], output["local"] = orientation, local
     output["aligned_valid_reads"] = 1
     return output
 
 
-def reference_border(sequence, position, orientation):
-    """
-    Genome dinucleotide at a transposon junction.
+# read length (bp) used to find the genome positions where reads can be placed
+# uniquely (see unique_read_windows) when neither --min-mappable nor a measurement is known
+MIN_MAP_DEFAULT = 50
 
-    Taken from the reference rather than the read, so sequencing errors in the
-    first read bases cannot change it. The format is the one the read-based
-    border used: "+" gives the forward-strand bases at position and position+1;
-    "-" gives the forward-strand bases at position and position-1 (reversed,
-    not complemented - Essential_Finder complements "-" borders, yielding the
-    dinucleotide at the read's 5' end). Contigs are treated as circular.
+# largest gap (bp between them) for a gene and the next gene on the same strand to be
+# treated as one operon, when noting possible polar effects in the final table (--operon-gap)
+OPERON_GAP_DEFAULT = 50
+
+
+def min_map_length(settings):
+    """
+    Read length used to find the uniquely mappable positions, from the run
+    settings (cmd_input.txt, as read by variables_parser): --min-mappable when
+    the user gave it ("min_mappable"), otherwise the length measured from the
+    reads by a full run ("min_mappable_measured", see sam2insertions),
+    otherwise MIN_MAP_DEFAULT. Returns (length, where it comes from).
+    """
+    for key, source in (("min_mappable", "--min-mappable"), ("min_mappable_measured", "measured from the reads")):
+        value = settings.get(key)
+        if value not in (None, "None", ""):
+            return int(value), source
+    return MIN_MAP_DEFAULT, "default"
+
+
+def record_setting(settings_path, key, value):
+    """
+    Sets `key : value` in a run settings file (cmd_input.txt), replacing the
+    line of that key if there is one.
+    """
+    with open(settings_path) as handle:
+        lines = [line for line in handle if setting_name(line.split(" : ")[0]) != key]
+    lines.append(f"{key} : {value}\n")
+    with open(settings_path, "w") as handle:
+        handle.writelines(lines)
+
+
+def unique_read_windows(sequences, k):
+    """
+    Which k-bp reads can be placed uniquely on the genome.
 
     Parameters
     ----------
-    sequence : str
-        Contig sequence.
-    position : int
-        1-based junction position.
-    orientation : str
-        "+" or "-".
+    sequences : dict
+        Contig id -> sequence.
+    k : int
+        Read length.
+
+    Returns
+    -------
+    dict
+        Contig id -> boolean array U, where U[i] is True when the k-mer starting
+        at 0-based position i (forward strand; contigs treated as circular)
+        occurs exactly once in the genome, counting both strands of every contig.
+        A '+' insertion at 1-based position p yields the read of window p-1; a
+        '-' insertion at p yields the reverse complement of window p-k.
+        k-mers containing non-ACGT bases count as not unique. Matching is exact:
+        copies differing by a few mismatches count as unique here, although an
+        aligner may still give their reads a low MAPQ.
     """
-    i = position - 1
-    if orientation == "+":
-        return sequence[i] + sequence[(i + 1) % len(sequence)]
-    return sequence[i] + sequence[(i - 1) % len(sequence)]
+    lookup = np.full(256, 4, dtype=np.uint64)
+    for code, base in enumerate("ACGT"):
+        lookup[ord(base)] = code
+    multiplier = np.uint64(0x9E3779B97F4A7C15)  # odd 64-bit constant; hashes wrap modulo 2**64
+
+    def window_hashes(codes):
+        length = len(codes)
+        extended = np.concatenate([codes, codes[:k - 1]])
+        hashes = np.zeros(length, dtype=np.uint64)
+        for j in range(k):
+            hashes = hashes * multiplier + (extended[j:j + length] + np.uint64(1))
+        ambiguous_base = np.concatenate([[0], np.cumsum(extended == 4)])
+        has_n = (ambiguous_base[k:k + length] - ambiguous_base[:length]) > 0
+        return hashes, has_n
+
+    forward, pooled = {}, []
+    for contig, sequence in sequences.items():
+        codes = lookup[np.frombuffer(sequence.upper().encode("ascii", "replace"), dtype=np.uint8)]
+        if len(codes) < k:
+            forward[contig] = None
+            continue
+        reverse_complement = np.where(codes < 4, np.uint64(3) - codes, np.uint64(4))[::-1]
+        fwd_hashes, fwd_n = window_hashes(codes)
+        rc_hashes, rc_n = window_hashes(reverse_complement)
+        forward[contig] = (fwd_hashes, fwd_n)
+        pooled += [fwd_hashes[~fwd_n], rc_hashes[~rc_n]]
+
+    values, counts = np.unique(np.concatenate(pooled), return_counts=True) if pooled else (np.zeros(0, np.uint64), np.zeros(0))
+    unique = {}
+    for contig, sequence in sequences.items():
+        if forward[contig] is None:
+            unique[contig] = np.zeros(len(sequence), dtype=bool)
+            continue
+        hashes, has_n = forward[contig]
+        index = np.clip(np.searchsorted(values, hashes), 0, len(values) - 1)
+        unique[contig] = (~has_n) & (values[index] == hashes) & (counts[index] == 1)
+    return unique

@@ -1,0 +1,10 @@
+.git
+.github
+.vscode
+.pytest_cache
+build
+dist
+*.egg-info
+**/__pycache__
+**/*.pyc
+tnseeker_example*

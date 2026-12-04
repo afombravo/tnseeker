@@ -1,6 +1,7 @@
+import collections
 import numpy as np
 import os
-from tnseeker.extras.helper_functions import colourful_errors,csv_writer,file_finder,variables_parser,load_features,inter_gene_annotater,bowtie2parser,reference_border
+from tnseeker.extras.helper_functions import colourful_errors,csv_writer,variables_parser,load_features,inter_gene_annotater,bowtie2parser,transposon_read,unique_read_windows,min_map_length,record_setting
 from matplotlib import pyplot as plt
 from colorama import Fore
 import sys
@@ -10,16 +11,20 @@ import sys
     and generate statistics, including the read histogram, for further analysis.
 """
 
+# joins the annotations of the features containing one insertion in the barcode tables
+# (never found in gene products, which can contain ';' or ',')
+FEATURE_SEPARATOR = " | "
+
 def main(argv):
     global variables
     variables = variables_parser(argv)
-    variables['files'] = file_finder(variables['directory'], ['*.sam'])
-    variables["read_threshold"] = variables["read_threshold"] == "True"
-    variables["read_value"] = int(variables["read_value"]) if variables["read_threshold"] else 0
-    variables["barcode"] = variables["barcode"] == "True"
-    variables["MAPQ"] = int(variables["MAPQ"])
-    variables['intergenic_size_cutoff'] = int(variables['intergenic_size_cutoff'])
-    variables['cpus'] = int(variables['cpus'])
+    variables["sam_file"] = os.path.join(variables["directory"], "alignment.sam")
+    variables["read_threshold"] = int(variables["read_threshold"])
+    variables["barcodes"] = variables["barcodes"] == "True"
+    variables["min_quality"] = int(variables["min_quality"])
+    variables["settings_path"] = argv  # the measured read length is recorded there (min_mappable_measured)
+    variables["intergenic_margin"] = int(variables["intergenic_margin"])
+    variables["paired_end"] = variables["paired_end"] == "True"
 
     extractor()
 
@@ -29,47 +34,50 @@ def plotter(insertion_count, naming, output_folder):
     for key in insertion_count:
         reads.append(insertion_count[key].count)
 
-    log_reads = np.log10(reads)
-    
+    if not reads:
+        return f"Read distribution for {naming}: no insertions\n"
+    reads = np.asarray(reads, dtype=float)
+
     median = np.median(reads)
     average = int(np.average(reads))
     std = int(np.std(reads))
-    
-    statstics = f"Read distribution for {naming}:\n  Median: {median}\n  Average: {average}\n  Std: {std}\n"
-    
-    fig, ax1 = plt.subplots()  
 
-    plt.hist(log_reads, weights=np.ones(len(log_reads)) / len(log_reads), bins = 30, color = "orange")
+    statistics = f"Read distribution for {naming}:\n  Median: {median}\n  Average: {average}\n  Std: {std}\n"
 
-    plt.title('Read Histogram')
-    plt.xlabel("Reads per insertion (log10)")
-    plt.ylabel("Tn5 Insertion Frequency")
+    fig, ax = plt.subplots(figsize=(6, 3.6))
+    # read counts are whole numbers: bin edges halfway between them, about evenly spaced on the log axis
+    edges = np.unique(np.round(np.logspace(0, np.log10(reads.max() + 1), 40))) - 0.5
+    edges = np.append(edges, reads.max() + 0.5)
+    ax.hist(reads, bins=edges, weights=np.full(len(reads), 100 / len(reads)), color="#0072B2", edgecolor="none")
+    ax.set_xscale("log")
+    ax.set_xlim(0.5, edges[-1] * 1.2)
+    ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda value, _: f"{value:,.0f}"))
+    ax.axvline(median, color="0.35", linestyle="--", linewidth=1, label=f"Median ({median:g} reads)")
+    ax.set_title(f"Reads per insertion site ({len(reads):,} insertion sites)", size=10)
+    ax.set_xlabel("Reads per insertion site")
+    ax.set_ylabel("Insertion sites (%)")
+    ax.legend(frameon=False, fontsize=8)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(output_folder + f"/read_distribution_{naming}.png", dpi=300)
+    plt.close(fig)
 
-    ax1.spines['top'].set_visible(False)
-    ax1.spines['right'].set_visible(False)
-    ax1.spines['bottom'].set_visible(True)
-    ax1.spines['left'].set_visible(True)
-    
-    ax1.legend([naming], loc="upper right",prop={'size': 6.5})
-    
-    plt.savefig(output_folder + f"/read_distribution_{naming}.png", dpi=300)
-    plt.close()
-    
-    return statstics
+    return statistics
 
 class Insertion():
-    
-    def __init__(self, contig=None, local=None, border=None, orientation=None,\
-                 count=None,barcode=None,mapQ=0,read_id=None):
+    ''' One unique insertion (contig, 1-based junction position, orientation):
+    its reads, their summed (then average) MAPQ, reads per barcode and the
+    features containing it. '''
+
+    def __init__(self, contig=None, local=None, orientation=None, count=None, mapQ=0):
 
         self.contig = contig
         self.local = local
         self.orientation = orientation
-        self.seq = border
         self.count = count
         self.mapQ = mapQ
-        self.barcode = barcode or {}
-        self.read_id = read_id
+        self.barcode = {}
         # one (name, product, gene orientation, relative position) per feature containing the insertion
         self.annotations = []
 
@@ -79,31 +87,49 @@ class Insertion():
         once per gene), or a single empty entry when it is in none. '''
         return self.annotations or [(None, None, None, None)]
 
+    def joined_annotation(self):
+        ''' Annotation columns for the barcode tables, which list an insertion
+        once: the features containing it joined with FEATURE_SEPARATOR, in the
+        same order in every column (e.g. "geneA | geneB" and "+ | -"). An
+        insertion in a single feature (or in none) keeps its plain values. '''
+        rows = self.annotation_rows()
+        if len(rows) == 1:
+            return rows[0]
+        return tuple(FEATURE_SEPARATOR.join("" if value is None else str(value) for value in column)
+                     for column in zip(*rows))
+
 def extractor():
 
     aligned_reads, aligned_valid_reads, junction_clipped_reads = 0, 0, 0
+    flag_counts = {}  # SAM flag -> aligned reads (to explain a run without insertions)
     insertion_count = {}
+    ambiguous_count = {}  # (contig, position, orientation) -> reads rejected as multi-mapping / low MAPQ
+    aligned_lengths = {}  # aligned read length -> number of transposon reads (see measured_read_length)
 
-    # [forward, reverse] flags of the transposon read (read 1 in paired-end runs)
-    flag_list = [0, 16]
-    if variables['seq_type']=="PE":
-        flag_list = [99, 83]
-        
-    sam_file = variables['files'][0]
+    paired_end = variables["paired_end"]  # the transposon read is then read 1 (see transposon_read)
+    sam_file = variables["sam_file"]
 
     colourful_errors("INFO",
         "Parsing Bowtie alignments into an insertion matrix.")
-    
+
     with open(sam_file) as current:
         for line in current:
             sam = line.split('\t')
-            sam_output = bowtie2parser(sam,variables["MAPQ"],flag_list)
+            sam_output = bowtie2parser(sam, variables["min_quality"], paired_end)
             
             if "aligned_reads" in sam_output:
                 aligned_reads += 1
+                flag_counts[sam_output["flag"]] = flag_counts.get(sam_output["flag"], 0) + 1
 
             if "junction_clipped" in sam_output:
                 junction_clipped_reads += 1
+
+            if "aligned_length" in sam_output:
+                aligned_lengths[sam_output["aligned_length"]] = aligned_lengths.get(sam_output["aligned_length"], 0) + 1
+
+            if "ambiguous" in sam_output:
+                key = (sam_output["contig"], sam_output["local"], sam_output["orientation"])
+                ambiguous_count[key] = ambiguous_count.get(key, 0) + 1
 
             if "aligned_valid_reads" in sam_output:
                 aligned_valid_reads += 1
@@ -118,32 +144,24 @@ def extractor():
                     insertion_count[key].count += 1
                     insertion_count[key].mapQ += sam_output["map_quality"]
                 
-                if variables['barcode']:
-                    bar = None
-                    if ":BC:" in sam[0]:
-                        bar = sam[0].split(":BC:" )[1]
-                    if bar != None:
-                        if bar in insertion_count[key].barcode:
-                            insertion_count[key].barcode[bar] += 1
-                        else:
-                            insertion_count[key].barcode[bar] = 1
+                # barcode added to the read name when trimming (none when empty: reads trimmed by earlier versions)
+                bar = sam[0].split(":BC:")[1] if variables["barcodes"] and ":BC:" in sam[0] else ""
+                if bar:
+                    insertion_count[key].barcode[bar] = insertion_count[key].barcode.get(bar, 0) + 1
+
+    if not insertion_count:
+        no_insertions_error(aligned_reads, flag_counts, paired_end, sum(ambiguous_count.values()), junction_clipped_reads)
 
     for key in insertion_count:
         insertion_count[key].mapQ = insertion_count[key].mapQ / insertion_count[key].count
 
-    annotations,contigs,sequences = annotation_ETL()
+    ambiguous_reads_writer(ambiguous_count)
+    measured = measured_read_length(aligned_lengths)
+    if measured:
+        variables["min_mappable_measured"] = measured
+        record_setting(variables["settings_path"], "min_mappable_measured", measured)
 
-    # junction dinucleotide from the reference (not the read), see reference_border
-    missing_contigs = set()
-    for insertion in insertion_count.values():
-        if insertion.contig in sequences:
-            insertion.seq = reference_border(sequences[insertion.contig], int(insertion.local), insertion.orientation)
-        else:
-            insertion.seq = ""
-            missing_contigs.add(insertion.contig)
-    if missing_contigs:
-        colourful_errors("WARNING",
-            f"No reference sequence for contig(s) {', '.join(sorted(missing_contigs))}; their insertions have no border sequence.")
+    annotations,contigs,sequences = annotation_ETL()
 
     colourful_errors("INFO","Annotating insertions.")
 
@@ -151,70 +169,111 @@ def extractor():
         colourful_errors("WARNING","Watch out, no genomic features were found. The annotation file is not being parsed correctly, or was not loaded - check paths.")
 
     final_compiled_insertions = dict(insertion_count)
-    if variables['read_threshold']:
-        final_compiled_insertions = dict_filter(final_compiled_insertions, variables['read_value'])
+    if variables["read_threshold"] > 0:
+        final_compiled_insertions = dict_filter(final_compiled_insertions, variables["read_threshold"])
 
-    intergenic_regions = inter_gene_annotater(annotations, contigs, variables['intergenic_size_cutoff'])
+    intergenic_regions = inter_gene_annotater(annotations, contigs, variables["intergenic_margin"])
     final_compiled_insertions = insertion_annotator(annotations, intergenic_regions, final_compiled_insertions)
 
-    if variables['barcode']:
-        barcoded_insertions_final = []
-        insertions_barcoded_final = []
-        barcoded2insertions,insertions2barcode = barcode_demultiplexer(final_compiled_insertions)
+    if variables["barcodes"]:
+        barcoded_insertions_final, insertions_barcoded_final = barcode_demultiplexer(final_compiled_insertions)
 
-        for barcode in barcoded2insertions:
-            barcoded_insertions_final.append(barcode)
-        
-        for insertion in insertions2barcode:
-            insertions_barcoded_final.append(insertion)
-
-        barcoded_insertions_final.sort(key=lambda x: (x[2], int(x[3])))
         barcoded_insertions_final.insert(0,["#Barcode"] + ["Barcode Reads"] +\
                                             ["Contig"] + ["position"] + ["Orientation"] + ["Total Reads in position"] + \
                                             ["Average MapQ"] + ["Gene Name"] + ["Gene Product"] + ["Gene Orientation"] + \
-                                            ["Relative Position in Gene (0-1)"])
-        
-        name = f"annotated_barcodes_{variables['strain']}.csv"
+                                            ["Relative Position in Gene (0-1)"] + ["Sites with this barcode"])
+
+        name = f"annotated_barcodes_{variables['name']}.csv"
         output_file_path = os.path.join(variables['directory'], name)
         csv_writer(output_file_path,barcoded_insertions_final)
 
-        insertions_barcoded_final.sort(key=lambda x: (x[0], int(x[1])))
         insertions_barcoded_final.insert(0,["#Contig"] + ["position"] + ["Orientation"] + ["Total Reads"] + \
                                             ["Average MapQ"] + ["Gene Name"] + ["Gene Product"] + ["Gene Orientation"] + \
                                             ["Relative Position in Gene (0-1)"] + ["Number of different barcodes in coordinate"] + \
-                                            ["Total barcode Reads"] + ["Barcodes (barcode:read)"])
-        name = f"barcoded_insertions_{variables['strain']}.csv"
+                                            ["Total barcode Reads"] + ["Reads without barcode"] + ["Barcodes (barcode:read)"])
+        name = f"barcoded_insertions_{variables['name']}.csv"
         output_file_path = os.path.join(variables['directory'], name)
         csv_writer(output_file_path,insertions_barcoded_final)
 
-    insertion_demultiplexer(final_compiled_insertions)
-        
-    q = plotter(insertion_count, f"Unique insertions_{variables['strain']}", variables['directory'])
+    q = plotter(insertion_count, f"Unique insertions_{variables['name']}", variables['directory'])
     reads = f"""\n    ####  \nALIGNMENT INFO\n    ####  \n\nTotal detected aligned reads: {aligned_reads}\nTotal quality passed reads: {aligned_valid_reads}\nQuality passing Vs. total aligned reads % ratio: {round(aligned_valid_reads/aligned_reads*100,2)}%\nReads rejected for clipping at the transposon junction: {junction_clipped_reads}\n"""
     total_insertions_count = f"Number of unique insertions in the library: {len(insertion_count)}\n"
-    
+    min_map, min_map_source = min_map_length(variables)
+    mappable = uniquely_mappable_share(sequences, min_map)
+    mappability = (f"Read length used to find uniquely mappable positions: {min_map}bp ({min_map_source})\n"
+                   f"Genome that can be mapped uniquely with {min_map}bp reads: {mappable:.2%}\n")
+
     print(f"\n{Fore.YELLOW} -- Library statistics -- {Fore.RESET}\n")
     print(f"{Fore.GREEN} Total aligned reads: {Fore.RESET}{aligned_reads}")
     print(f"{Fore.GREEN} Total quality passed reads: {Fore.RESET}{aligned_valid_reads}")
     print(f"{Fore.GREEN} Quality passing Vs. total aligned reads % ratio: {Fore.RESET}{round(aligned_valid_reads/aligned_reads*100,2)}%")
     print(f"{Fore.GREEN} Reads rejected for clipping at the transposon junction: {Fore.RESET}{junction_clipped_reads}")
     print(f"{Fore.GREEN} Number of total unique insertions: {Fore.RESET}{len(insertion_count)}")
+    print(f"{Fore.GREEN} Read length used to find uniquely mappable positions: {Fore.RESET}{min_map}bp ({min_map_source})")
+    print(f"{Fore.GREEN} Genome % that can be mapped uniquely with {min_map}bp reads: {Fore.RESET}{mappable:.2%}")
     print(f"\n{Fore.YELLOW} ---- {Fore.RESET}\n")
-    
-    with open("{}/library_stats_{}.log".format(variables['directory'],variables['strain']), "w+") as current:
-        current.write(reads+q+total_insertions_count)
+
+    with open("{}/library_stats_{}.log".format(variables['directory'],variables['name']), "w+") as current:
+        current.write(reads+q+total_insertions_count+mappability)
+
+    # written last: all_insertions_NAME.csv marks this step as finished (a later run skips it and deletes
+    # alignment.sam), so every other output of the step must already be there
+    insertion_demultiplexer(final_compiled_insertions)
+
+def no_insertions_error(aligned_reads, flag_counts, paired_end, rejected_quality, rejected_clipping):
+    ''' Stops the run with an explanation when no read gave an insertion. '''
+    if aligned_reads == 0:
+        reason = (f"no read aligned to the genome (see {variables['directory']}/bowtie_align_log.log): check the "
+                  f"transposon sequence (-T/--transposon), the read files and that the genome matches the reads.")
+    else:
+        common = sorted(flag_counts.items(), key=lambda item: -item[1])[:5]
+        accepted = sum(n for flag, n in flag_counts.items() if transposon_read(flag, paired_end))
+        reason = (f"{aligned_reads} reads aligned, but {accepted} of them are transposon reads "
+                  f"({'primary alignments of read 1' if paired_end else 'primary alignments of single-end reads'}). "
+                  f"Most common flags: {', '.join(f'{flag} ({n} reads)' for flag, n in common)}. "
+                  f"Of the transposon reads, {rejected_quality} were rejected as multi-mapping or below --min-quality "
+                  f"and {rejected_clipping} for clipping at the junction.")
+    colourful_errors("FATAL", f"No insertions found: {reason}")
+    sys.exit(1)
+
+
+def uniquely_mappable_share(sequences, read_length):
+    ''' Fraction of the genome positions where a read of read_length bp can be
+    placed uniquely (see unique_read_windows). '''
+    unique = unique_read_windows(sequences, read_length)
+    return sum(int(u.sum()) for u in unique.values()) / max(1, sum(len(s) for s in sequences.values()))
+
+def ambiguous_reads_writer(ambiguous_count):
+    ''' Writes ambiguous_insertions_NAME.csv: reads rejected due to either
+    multi-mapping or low MAPQ threshold, per junction position and orientation. '''
+    rows = sorted(([contig, int(local), orientation, reads] for (contig, local, orientation), reads in ambiguous_count.items()),
+                  key=lambda x: (x[0], x[1]))
+    csv_writer(os.path.join(variables['directory'], f"ambiguous_insertions_{variables['name']}.csv"),
+               [["#Contig", "position", "Orientation", "Reads"]] + rows)
+    colourful_errors("INFO", f"Reads rejected as multi-mapping or low quality: {sum(ambiguous_count.values())}.")
+
+
+def measured_read_length(aligned_lengths):
+    ''' Read length for finding the uniquely mappable positions, measured from
+    the reads: the 5th percentile of the aligned length (on the genome) of all
+    transposon reads, so that 95% of the reads are at least that long and a
+    position unique for this length is unique for them too.
+    aligned_lengths: aligned length -> number of reads. None without reads. '''
+    if not aligned_lengths:
+        return None
+    lengths = np.array(sorted(aligned_lengths))
+    cumulative = np.cumsum([aligned_lengths[length] for length in lengths])
+    return int(lengths[np.searchsorted(cumulative, 0.05 * cumulative[-1])])
 
 def annotation_ETL():
-    ''' Returns the annotated features, the contig lengths and the contig sequences.
-    The genome fasta (the alignment reference) takes precedence when available. '''
+    ''' Returns the annotated features, the contig lengths and the contig
+    sequences, from the annotation and the genome FASTA (the alignment reference). '''
 
-    fasta = variables.get('fasta')
-    fasta = fasta if fasta and os.path.isfile(fasta) else None
-    features, contig_lengths, sequences = load_features(variables['annotation_file'], fasta)
+    features, contig_lengths, sequences = load_features(variables["annotation"], variables["genome"])
 
     if not contig_lengths:
         colourful_errors("FATAL","No contig names and sizes were found in the annotation or fasta files. Please check the files.")
-        exit()
+        sys.exit(1)
 
     return features, contig_lengths, sequences
 
@@ -224,41 +283,62 @@ def dict_filter(dictionary,read_cut):
             del dictionary[key]
     return dictionary
 
-def barcode_demultiplexer(insertion_count):    
+def barcode_demultiplexer(insertion_count):
+    ''' Rows of annotated_barcodes (one per barcode and insertion, sorted by
+    barcode, then by reads from most to fewest, so that all the insertions of a
+    barcode are next to each other; barcodes of the usual length - the one with
+    most reads - come first, those of other lengths after them, by length) and
+    of barcoded_insertions (one per
+    insertion, by contig and position; its barcodes listed from most to fewest
+    reads). An insertion inside overlapping features is listed once, with the
+    annotations of all of them joined (see Insertion.joined_annotation), so
+    that every barcode read appears once. The last column of annotated_barcodes
+    is the number of insertions (contig, position, orientation) where exactly
+    the same barcode sequence was found, this one included. '''
     insertions2barcode,barcoded2insertions = [],[]
+    sites_per_barcode = collections.Counter(bar for insertion in insertion_count.values() for bar in insertion.barcode)
 
     for key in insertion_count:
         insertion = insertion_count[key]
-        barcodes = ''.join(f'{bar}:{read};' for bar,read in insertion.barcode.items())
+        by_reads = sorted(insertion.barcode.items(), key=lambda item: (-item[1], item[0]))
+        barcodes = ''.join(f'{bar}:{read};' for bar,read in by_reads)
         reads = sum(insertion.barcode.values())
-        # one row per feature containing the insertion (overlapping genes each get it)
-        for name, product, gene_orient, relative_gene_pos in insertion.annotation_rows():
-            for bar,read in insertion.barcode.items():
-                barcoded2insertions.append([bar] + \
-                                           [read] + \
-                                           [insertion.contig] + \
-                                           [insertion.local] + \
-                                           [insertion.orientation] + \
-                                           [insertion.count] + \
-                                           [insertion.mapQ] + \
-                                           [name] + \
-                                           [product] + \
-                                           [gene_orient] + \
-                                           [relative_gene_pos])
+        name, product, gene_orient, relative_gene_pos = insertion.joined_annotation()
+        for bar,read in insertion.barcode.items():
+            barcoded2insertions.append([bar] + \
+                                       [read] + \
+                                       [insertion.contig] + \
+                                       [insertion.local] + \
+                                       [insertion.orientation] + \
+                                       [insertion.count] + \
+                                       [insertion.mapQ] + \
+                                       [name] + \
+                                       [product] + \
+                                       [gene_orient] + \
+                                       [relative_gene_pos] + \
+                                       [sites_per_barcode[bar]])
 
-            insertions2barcode.append([insertion.contig] + \
-                              [insertion.local] + \
-                              [insertion.orientation] + \
-                              [insertion.count] + \
-                              [insertion.mapQ] + \
-                              [name] + \
-                              [product] + \
-                              [gene_orient] + \
-                              [relative_gene_pos] + \
-                              [len(insertion.barcode)] + \
-                              [reads] + \
-                              [barcodes])
+        insertions2barcode.append([insertion.contig] + \
+                          [insertion.local] + \
+                          [insertion.orientation] + \
+                          [insertion.count] + \
+                          [insertion.mapQ] + \
+                          [name] + \
+                          [product] + \
+                          [gene_orient] + \
+                          [relative_gene_pos] + \
+                          [len(insertion.barcode)] + \
+                          [reads] + \
+                          [insertion.count - reads] + \
+                          [barcodes])
 
+    reads_by_length = collections.Counter()
+    for insertion in insertion_count.values():
+        for bar, read in insertion.barcode.items():
+            reads_by_length[len(bar)] += read
+    usual = reads_by_length.most_common(1)[0][0] if reads_by_length else 0
+    barcoded2insertions.sort(key=lambda x: (len(x[0]) != usual, len(x[0]), x[0], -x[1], x[2], int(x[3]), x[4]))
+    insertions2barcode.sort(key=lambda x: (x[0], int(x[1]), x[2]))
     return barcoded2insertions,insertions2barcode
 
 def insertion_annotator(annotations, intergenic_regions, insertion_count):
@@ -309,7 +389,6 @@ def insertion_demultiplexer(dictionary):
             insertions.append([insertion.contig] + \
                               [insertion.local] + \
                               [insertion.orientation] + \
-                              [insertion.seq] + \
                               [insertion.count] + \
                               [insertion.mapQ] + \
                               [name] + \
@@ -318,27 +397,21 @@ def insertion_demultiplexer(dictionary):
                               [relative_gene_pos])
 
     # bedgraph is 0-based, half-open: the 1-based position p spans [p-1, p)
-    bedgraph_plus,bedgraph_minus = "",""
+    bedgraph = {"+": [], "-": []}
     for insertion in unique_insertions:
-        line = f"{insertion.contig}\t{int(insertion.local)-1}\t{insertion.local}\t{insertion.count}\n"
-        if insertion.orientation == "+":
-            bedgraph_plus += line
-        else:
-            bedgraph_minus += line
+        bedgraph["+" if insertion.orientation == "+" else "-"].append(
+            f"{insertion.contig}\t{int(insertion.local)-1}\t{insertion.local}\t{insertion.count}\n")
 
-    insertions.insert(0,["#Contig"] + ["position"] + ["Orientation"] + \
-                        ["Transposon chromosome Border Sequence"] + ["Read Counts"] + \
+    insertions.insert(0,["#Contig"] + ["position"] + ["Orientation"] + ["Read Counts"] + \
                         ["Average mapQ across reads"] + ["Gene Name"] + ["Gene Product"] + \
                         ["Gene Orientation"] + ["Relative Position in Gene (0-1)"])
     
-    output_file_path = os.path.join(variables['directory'], f"all_insertions_{variables['strain']}.csv") #all the unique insertions
+    output_file_path = os.path.join(variables['directory'], f"all_insertions_{variables['name']}.csv") #all the unique insertions
     csv_writer(output_file_path,insertions)
 
-    #write the bedgraph file
-    with open(os.path.join(variables['directory'], f"all_insertions_{variables['strain']}_bedgraph_plus.bedgraph"), "w+") as current:
-        current.write(bedgraph_plus)
-    with open(os.path.join(variables['directory'], f"all_insertions_{variables['strain']}_bedgraph_minus.bedgraph"), "w+") as current:
-        current.write(bedgraph_minus)
+    for strand, name in (("+", "plus"), ("-", "minus")):
+        with open(os.path.join(variables['directory'], f"all_insertions_{variables['name']}_bedgraph_{name}.bedgraph"), "w+") as current:
+            current.writelines(bedgraph[strand])
 
 if __name__ == "__main__":
-    main(sys.argv[0])
+    main(sys.argv[1])
